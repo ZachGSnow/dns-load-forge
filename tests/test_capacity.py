@@ -253,6 +253,19 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual([s["target_qps"] for s in report["steps"]], [150, 300])
         self.assertEqual(report["limit"], "max")
 
+    def test_a_search_whose_connections_will_not_open_says_why(self) -> None:
+        """Regression: a step whose pool could not open ended the search in a traceback."""
+        args = parse(["capacity", "--mock", "--start-qps", "150", "--max-qps", "300", "--step-seconds", "3",
+                      "--refine", "0", "--personas", "50"])
+        refused = OSError("cannot connect to 127.0.0.1:53: refused")
+        buffer = io.StringIO()
+        with mock.patch.object(cli, "_load_lists", return_value=tiny_catalogue()), mock.patch.object(
+            cli, "run_threaded", side_effect=refused
+        ), contextlib.redirect_stdout(buffer):
+            code = cli.cmd_capacity(args)
+        self.assertEqual(code, 2)
+        self.assertIn("Search failed:\n  - cannot connect to 127.0.0.1:53: refused", buffer.getvalue())
+
     def test_capacity_takes_no_fixed_rate(self) -> None:
         """--qps and --duration would be ignored by a search, so they are not offered."""
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
