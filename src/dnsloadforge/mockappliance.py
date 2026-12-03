@@ -432,25 +432,37 @@ class MockAppliance:
         return self
 
     def _bind(self) -> tuple[socket.socket, socket.socket | None]:
-        """UDP, and TCP on the same port number, as a real server listens.  With
-        an ephemeral port the pair is retried until both halves fit."""
-        for _attempt in range(20):
+        """UDP, and TCP on the same port number, as a real server listens.
+
+        With an ephemeral port, TCP picks the number and UDP follows.  The other
+        way round failed on a Windows CI runner: Windows reserves ranges of TCP
+        ports (Hyper-V and WinNAT do), UDP kept drawing numbers TCP may not bind,
+        and twenty tries in a row came up empty.  TCP's own pick skips the
+        reserved ranges, and a UDP port is seldom taken."""
+        host, port = self.config.host, self.config.port
+        if not self.config.tcp:
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            udp.bind((self.config.host, self.config.port))
-            if not self.config.tcp:
-                return udp, None
+            udp.bind((host, port))
+            return udp, None
+        for _attempt in range(20):
             tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             if sys.platform != "win32":
                 # Lets a restarted mock rebind while old connections sit in
                 # TIME_WAIT.  Not on Windows, where it lets two sockets share a port.
                 tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                tcp.bind((self.config.host, udp.getsockname()[1]))
+                tcp.bind((host, port))
                 tcp.listen(128)
             except OSError:
                 tcp.close()
+                raise
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp.bind((host, tcp.getsockname()[1]))
+            except OSError:
                 udp.close()
-                if self.config.port:
+                tcp.close()
+                if port:
                     raise
                 continue
             tcp.settimeout(0.25)
