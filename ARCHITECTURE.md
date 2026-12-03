@@ -19,6 +19,7 @@ src/dnsloadforge/
   profiles.py        the 10,000-worker office model (roles, mixes, hot sets, arrivals)
   engine.py          asyncio sender: pacing, bursts, in-flight budget, classification
   transports.py      TCP, DoT and DoH: one-shot probes, and the connection pools a run sends through
+  http2.py           HTTP/2 for DoH: HPACK, frames, flow control - sans-IO, bytes in and events out
   stats.py           aggregation, rolling windows, percentiles, findings, verdict
   server.py          stdlib HTTP + SSE dashboard, run/compare control, list jobs, request screening
   mockappliance.py   simulated filtering appliance, 8 scenarios, standalone CLI
@@ -227,8 +228,13 @@ connections drops queries the way the in-flight budget does instead of queueing 
   counting it would make an encrypted transport look slower than it is.
 * **TCP and DoT pipeline and match by ID.** Quad9, Google and Cloudflare all answered a
   pipelined batch out of order when it was checked, so nothing may assume order.
-* **DoH sends one request per connection at a time.** HTTP/1.1 answers strictly in order,
-  so a pipeline would let one slow lookup hold up the rest. A page load fires up to
+* **DoH speaks HTTP/2 when the server offers it.** Browsers and resolver libraries do, and
+  Quad9 speaks nothing else, so one TLS handshake before the run offers `h2` and
+  `http/1.1` by ALPN and the answer picks the pool. A few HTTP/2 connections carry every
+  query, each on a stream of its own, up to the server's `MAX_CONCURRENT_STREAMS`; more
+  open when the streams run out.
+* **Over HTTP/1.1, one request per connection at a time.** HTTP/1.1 answers strictly in
+  order, so a pipeline would let one slow lookup hold up the rest. A page load fires up to
   `MAX_BURST` (24) lookups at once, so a pool starts with room for a whole burst and grows
   when it runs short; four connections dropped a third of a 20-qps run against real DoH
   services, every drop inside a burst.
@@ -238,13 +244,33 @@ connections drops queries the way the in-flight budget does instead of queueing 
   query's latency keeps counting from its first send. A connection counts as lost only
   when a close cost queries or came with an error, or when it stopped answering for twice
   the timeout.
-* **HTTP/1.1 only.** HTTP/2 is not in the standard library. A service that insists on it
-  answers 505 (Quad9 does), which the preflight probe explains.
+* **HTTP/2 is written here, sans-IO.** It is not in the standard library, so `http2.py`
+  has the part of RFC 9113 and RFC 7541 a DoH client needs: frames, SETTINGS, PING,
+  CONTINUATION, padding, flow control both ways, RST_STREAM and GOAWAY, and HPACK with the
+  Huffman table generated from the RFC's own text. Its connections take bytes and return
+  events, so the asyncio pool, the one-shot probe and the mock share one implementation.
+  Push is switched off in SETTINGS; a stream the server did not process (REFUSED_STREAM,
+  or above a GOAWAY's last stream ID) is sent once more on another connection, as RFC 9113
+  allows; and a connection that runs out of stream IDs or says GOAWAY finishes what it
+  carries and is replaced. HPACK is tested against every example in RFC 7541 and against
+  HEADERS frames recorded from Quad9 and Google.
+* **A query that timed out is given up, not reset.** HTTP/2 servers count resets:
+  nghttp2, under Apache, Node, nghttpx and the DoH servers in Unbound and Knot Resolver,
+  ends a connection whose client resets more than a burst of 1,000 streams and then 33 a
+  second (its defence against rapid reset, CVE-2023-44487). An overloaded filter times
+  out more queries than that, so a reset for each would have the server cut the pool's
+  connections, and the cuts would be blamed on the filter. The stream stays open until
+  the server ends it, and a connection with half its stream limit given up on is retired
+  and replaced; a quarter is enough when a pool fixed by `--connections` runs out of
+  room. A connection the server sends away before answering anything makes the next one
+  wait, from 0.2 s doubling to 2 s, so a server at its connection limit is not hammered
+  with handshakes.
 * **The mock has no certificate.** The standard library cannot make one, and a key in the
   repository would be a key in the repository, so the mock speaks TCP (on its UDP port,
-  as a real server does) and DoH over plain HTTP. The TLS layer was verified live against
-  Quad9, Google, Cloudflare and OpenDNS, and the code that is TLS-specific -- the context
-  and the wording of certificate errors -- is small and tested directly.
+  as a real server does) and DoH over plain HTTP: HTTP/1.1, or HTTP/2 with prior knowledge
+  (h2c) to a client that opens with the HTTP/2 preface. The TLS layer was verified live
+  against Quad9, Google, Cloudflare and OpenDNS, and the code that is TLS-specific -- the
+  context, ALPN and the wording of certificate errors -- is small and tested directly.
 
 ### Capacity search judges the generator before the target
 

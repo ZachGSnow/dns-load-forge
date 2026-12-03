@@ -835,11 +835,13 @@ def context_for_target(
     cache_dir: str | None = None,
     verify: bool = True,
     ca_file: str = "",
+    http_version: str = "auto",
 ) -> CheckContext:
     """The checks' view of a :class:`~dnsloadforge.targets.Target`: its address,
     how to reach it, and the rules it is judged by.  ``samples`` are block-listed
     names for the cross-type check; by default the first few of the cached threat
-    lists.  ``verify`` and ``ca_file`` say how to check a DoT or DoH certificate."""
+    lists.  ``verify`` and ``ca_file`` say how to check a DoT or DoH certificate,
+    and ``http_version`` which HTTP DoH speaks (see ``--http-version``)."""
     from .domainlist import cached_names
     from .targets import BLOCK_CATEGORIES
 
@@ -856,6 +858,7 @@ def context_for_target(
             path=target.doh_path,
             verify=verify,
             ca_file=target.ca_file or ca_file,
+            http_version=http_version,
         )
     return CheckContext(
         via=via,

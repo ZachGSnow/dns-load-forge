@@ -41,7 +41,16 @@ from .mockappliance import SCENARIOS, MockAppliance
 from .profiles import ROLES
 from .report import render_report
 from .server import DEFAULT_HOST, DEFAULT_PORT, COMPARE_COOLDOWN_S, _is_loopback, serve
-from .spec import CATEGORY_EXPECTED, DEFAULT_PORTS, TRANSPORT_LABELS, TRANSPORTS, Category, RunConfig, invocation
+from .spec import (
+    CATEGORY_EXPECTED,
+    DEFAULT_PORTS,
+    HTTP_VERSIONS,
+    TRANSPORT_LABELS,
+    TRANSPORTS,
+    Category,
+    RunConfig,
+    invocation,
+)
 from .stats import StatsAggregator
 from .targets import (
     BLOCK_CATEGORIES,
@@ -289,6 +298,13 @@ def _add_transport_args(group) -> None:
         "--insecure",
         action="store_true",
         help="do not check the server's certificate: still encrypted, but not authenticated",
+    )
+    group.add_argument(
+        "--http-version",
+        choices=HTTP_VERSIONS,
+        default="auto",
+        help="DoH's HTTP version: auto (default) speaks HTTP/2 when the server offers it in the TLS handshake, "
+        "as browsers do, else HTTP/1.1; 1.1 or 2 insist.  Over plain http://, auto is HTTP/1.1 and 2 is h2c",
     )
 
 
@@ -636,6 +652,7 @@ def build_config(args: argparse.Namespace, target: Target | None = None) -> RunC
         tls_verify=not getattr(args, "insecure", False),
         ca_file=getattr(args, "ca_file", None) or "",
         connections=max(0, int(getattr(args, "connections", 0) or 0)),
+        http_version=getattr(args, "http_version", None) or "auto",
     )
     return target.apply(config)
 
@@ -738,7 +755,9 @@ def preflight(
 
     if not problems and not mock_mode:
         reachable, why = probe_target(config)
-        if not reachable:
+        if not reachable and why.startswith("HTTP "):  # a status came back: the server is there
+            problems.append(f"{config.target} answered a DNS probe with {why}")
+        elif not reachable:
             problems.append(
                 f"nothing answered a DNS probe on {config.target}"
                 + (f": {why}" if why else "")
@@ -752,7 +771,9 @@ def preflight(
             if other.target == config.target:
                 continue
             reachable, why = probe_target(other)
-            if not reachable:
+            if not reachable and why.startswith("HTTP "):
+                problems.append(f"{other.target} ({target.name}) answered a DNS probe with {why}")
+            elif not reachable:
                 problems.append(f"nothing answered a DNS probe on {other.target} ({target.name}): {why or 'no answer'}.")
 
     total = catalogue.total()
@@ -830,6 +851,11 @@ def print_banner(config: RunConfig, catalogue: DomainCatalogue, args: argparse.N
         detail = ""
         if config.transport in ("tls", "https"):
             detail = ", certificate checked" if config.tls_verify else ", certificate NOT checked (--insecure)"
+        if config.transport in ("https", "http"):
+            detail += {
+                "2": ", HTTP/2" if config.transport == "https" else ", HTTP/2 (h2c)",
+                "1.1": ", HTTP/1.1",
+            }.get(config.http_version, ", HTTP/2 if offered" if config.transport == "https" else ", HTTP/1.1")
         pool = f"{config.connections} connection(s)" if config.connections else "a connection pool"
         print(f"  transport       {TRANSPORT_LABELS[config.transport]}{detail}; {pool} per thread")
     print(f"  simulated        {config.personas:,} workers across {len(config.source_ips) or 1} source IP(s)")
@@ -881,6 +907,14 @@ def print_summary(summary: dict, *, as_json: bool = False) -> None:
           f"  p99 {latency.get('p99', 0):.1f}ms  max {latency.get('max', 0):.1f}ms")
     if summary.get("malformed"):
         print(f"  malformed       {summary['malformed']:,} unparseable responses")
+    pool = snapshot.get("connections")
+    if pool:
+        over = f" over {pool['protocol']}" if pool.get("protocol") else ""
+        line = f"{pool.get('opened', 0):,} opened{over}, {pool.get('lost', 0):,} lost"
+        for key, words in (("failed", "could not open"), ("retried", "re-sent"), ("busy_drops", "busy drops")):
+            if pool.get(key):
+                line += f", {pool[key]:,} {words}"
+        print(f"  connections     {line}")
 
     rcodes = snapshot.get("rcodes", {})
     nonzero = [(k, v) for k, v in rcodes.items() if v]
@@ -1046,7 +1080,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             add("source IP pool", "fail", str(exc))
 
     if target is not None:
-        config = target.apply(RunConfig(tls_verify=not args.insecure, ca_file=args.ca_file or ""))
+        config = target.apply(
+            RunConfig(tls_verify=not args.insecure, ca_file=args.ca_file or "", http_version=args.http_version)
+        )
         reachable, why = probe_target(config)
         add(
             "target",
@@ -1569,7 +1605,8 @@ def cmd_bench(args: argparse.Namespace) -> int:
     # without the encryption.
     wanted = getattr(args, "transport", None) or "udp"
     transport = {"tls": "tcp", "https": "http"}.get(wanted, wanted)
-    via = {"tcp": ", TCP", "http": ", DoH"}.get(transport, "")
+    http_version = getattr(args, "http_version", None) or "auto"
+    via = {"tcp": ", TCP", "http": ", h2c" if http_version == "2" else ", DoH"}.get(transport, "")
     mock = MockAppliance(
         scenario="good",
         latency_ms=0.05,
@@ -1585,6 +1622,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 server=mock.host,
                 port=(mock.doh_port or 0) if transport == "http" else mock.port,
                 transport=transport,
+                http_version=http_version,
                 connections=max(0, int(getattr(args, "connections", 0) or 0)),
                 personas=personas,
                 target_qps=qps,
@@ -1812,6 +1850,7 @@ def cmd_checks(args: argparse.Namespace) -> int:
         cache_dir=args.cache_dir,
         verify=not args.insecure,
         ca_file=args.ca_file or "",
+        http_version=args.http_version,
     )
     quiet = getattr(args, "json", False)
     if not quiet:

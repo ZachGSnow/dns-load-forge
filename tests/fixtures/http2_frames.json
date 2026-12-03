@@ -1,0 +1,105 @@
+{
+  "_comment": "Raw HTTP/2 frames from public DoH servers (two A queries on one connection, example.com then example.net), captured on 2026-12-03 UTC, to pin the HTTP/2 client and its HPACK decoder against what real servers send: Huffman-coded literals, dynamic-table indexing across responses, END_STREAM on an empty DATA frame, an unasked PING.  Checked before saving: no client address, location or anything else about the machine that asked.",
+  "captures": [
+    {
+      "label": "quad9",
+      "server": "dns.quad9.net",
+      "address": "9.9.9.9",
+      "frames": [
+        "000006040000000000000300000064",
+        "000000040100000000",
+        "00004d010400000001885f901d75d0620d263d4c495216a4a840e62f5888a47e561cc581c7bf0f0d0237324090f2b10f524b52564faacab1eb498f523f85a8e8a8d2cb40851d09591dc9889d983f9b8d34cff354012a",
+        "0000480001000000014db881800001000200000001076578616d706c6503636f6d0000010001c00c00010001000000440004ac4293f3c00c000100010000004400046814179a0000290200000000000000",
+        "00001401040000000388c25888a47e561cc58190030f0d023732c1c0bf",
+        "000048000100000003ce4a81800001000200000001076578616d706c65036e65740000010001c00c000100010000012c0004ac42af3bc00c000100010000012c00046814150800002904d0000000000000"
+      ],
+      "responses": [
+        {
+          "stream": 1,
+          "status": 200,
+          "qname": "example.com",
+          "headers": {
+            ":status": "200",
+            "content-type": "application/dns-message",
+            "cache-control": "max-age=68",
+            "content-length": "72",
+            "x-content-type-options": "nosniff",
+            "alt-svc": "h3=\":443\"",
+            "access-control-allow-origin": "*"
+          }
+        },
+        {
+          "stream": 3,
+          "status": 200,
+          "qname": "example.net",
+          "headers": {
+            ":status": "200",
+            "content-type": "application/dns-message",
+            "cache-control": "max-age=300",
+            "content-length": "72",
+            "x-content-type-options": "nosniff",
+            "alt-svc": "h3=\":443\"",
+            "access-control-allow-origin": "*"
+          }
+        }
+      ]
+    },
+    {
+      "label": "google",
+      "server": "dns.google",
+      "address": "8.8.8.8",
+      "frames": [
+        "000012040000000000000300000064000400100000000600010000",
+        "000004080000000000000f0001",
+        "000000040100000000",
+        "0000fa010400000001884090f2b10f524b52564faacab1eb498f523f85a8e8a8d2cb78a0a47e561cc58190b6cb80003ed43544a2d90bbad8ef9e919aa47da95d85a0e3930f1296df3dbf4a01952f948a0802714006e361b8db4a62d1bf6496df3dbf4a01952f948a0802714006e361b8db4a62d1bf588faec3771a4bf4a523f2b0e62c0c801f5f901d75d0620d263d4c495216a4a840e62f7692c7bf7eb5105b3b96c53fab6aeb51fc55fdff5c023732408cf2b794216aec3a4a4498f57f0130408bf2b4b60e92ac7ad263d48f89dd0e8c1ab6e4c5934f40851d09591dc9a49d983f9b8d34cff3f6a523804dbe20001f53b2b09f83f9b8d34cff3f6a523804dbe20001",
+        "0000480000000000015cd481800001000200000001076578616d706c6503636f6d0000010001c00c000100010000012c0004ac4293f3c00c000100010000012c00046814179a0000290200000000000000",
+        "000000000100000001",
+        "0000080600000000000000000000000039",
+        "00002401040000000388c7c60f1296df3dbf4a01952f948a0802714006e361b8db4a62d1bfc5c4c3c2c1c0bfbe",
+        "000048000000000003a94081800001000200000001076578616d706c65036e65740000010001c00c000100010000012c0004ac42af3bc00c000100010000012c0004681415080000290200000000000000",
+        "000000000100000003"
+      ],
+      "responses": [
+        {
+          "stream": 1,
+          "status": 200,
+          "qname": "example.com",
+          "headers": {
+            ":status": "200",
+            "x-content-type-options": "nosniff",
+            "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
+            "date": "Thu, 03 Dec 2026 01:51:54 GMT",
+            "expires": "Thu, 03 Dec 2026 01:51:54 GMT",
+            "cache-control": "private, max-age=300",
+            "content-type": "application/dns-message",
+            "server": "HTTP server (unknown)",
+            "content-length": "72",
+            "x-xss-protection": "0",
+            "x-frame-options": "SAMEORIGIN",
+            "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000"
+          }
+        },
+        {
+          "stream": 3,
+          "status": 200,
+          "qname": "example.net",
+          "headers": {
+            ":status": "200",
+            "x-content-type-options": "nosniff",
+            "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
+            "date": "Thu, 03 Dec 2026 01:51:54 GMT",
+            "expires": "Thu, 03 Dec 2026 01:51:54 GMT",
+            "cache-control": "private, max-age=300",
+            "content-type": "application/dns-message",
+            "server": "HTTP server (unknown)",
+            "content-length": "72",
+            "x-xss-protection": "0",
+            "x-frame-options": "SAMEORIGIN",
+            "alt-svc": "h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000"
+          }
+        }
+      ]
+    }
+  ]
+}

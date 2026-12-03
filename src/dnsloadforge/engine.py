@@ -53,7 +53,7 @@ from .spec import (
     is_reverse_name,
 )
 from .stats import RecordLog, StatsAggregator
-from .transports import QueryIds, TransportError, make_channel
+from .transports import Endpoint, QueryIds, TransportError, make_channel, negotiate_http_version
 
 __all__ = [
     "BLOCK_SIGNALS",
@@ -505,10 +505,28 @@ class DnsLoadEngine:
 
     async def _open_channels(self, targets: list[tuple[int, str]]) -> None:
         """TCP, DoT and DoH: a connection pool per source address, all opened
-        before the first query so no handshake is counted as latency."""
+        before the first query so no handshake is counted as latency.  DoH first
+        asks the server which HTTP version to speak (one TLS handshake, ALPN)."""
+        http_version = ""
+        if self.config.transport in ("https", "http"):
+            try:
+                http_version = await negotiate_http_version(
+                    Endpoint.from_config(self.config),
+                    targets[0][1] if targets else "",
+                    timeout=max(2.0, min(10.0, self.config.timeout_s * 2.5)),
+                )
+            except TransportError as exc:
+                raise OSError(f"cannot connect to {self.config.target}: {exc}") from exc
         channels = [
             make_channel(
-                self, self.config, index, ip, channels=len(targets), shard_count=self.shard_count, burst=MAX_BURST
+                self,
+                self.config,
+                index,
+                ip,
+                channels=len(targets),
+                shard_count=self.shard_count,
+                burst=MAX_BURST,
+                http_version=http_version,
             )
             for index, ip in targets
         ]

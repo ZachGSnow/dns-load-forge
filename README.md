@@ -253,30 +253,35 @@ python -m dnsloadforge --target "Cloudflare Family" --target "Cloudflare Family 
 | `--tls-name` | the name on the server's certificate, when `--server` is an address |
 | `--ca-file` | trust these CA certificates instead of the system's: an appliance with its own CA |
 | `--insecure` | skip the certificate check (still encrypted, but not authenticated) |
+| `--http-version` | DoH only: `auto` (default) speaks HTTP/2 when the server offers it, else HTTP/1.1; `1.1` or `2` insist |
 | `--connections` | connections per thread: TCP and DoT default to 4; DoH sizes its pool to the rate and grows it |
 
 In `targets.json` the same settings are `transport`, `tls_name`, `doh_path` and
-`ca_file`, or `url` for a DoH endpoint. The presets include FamilyShield and Cloudflare
-Family over DoH, Cloudflare Family and Quad9 over DoT, and Google over DoH as an unfiltered
-baseline. Comparing a service with its encrypted variant shows whether encrypted DNS is
-filtered the same way and what it costs in latency.
+`ca_file`, or `url` for a DoH endpoint. The presets include FamilyShield, Cloudflare Family
+and Quad9 over DoH, Cloudflare Family and Quad9 over DoT, and Google over DoH as an
+unfiltered baseline. Comparing a service with its encrypted variant shows whether encrypted
+DNS is filtered the same way and what it costs in latency.
 
 Connections are opened before the first query, so no handshake is counted as latency, and
-the dashboard shows the pool: connections opened and lost, queries re-sent, and any
-dropped because every connection was busy. TCP and DoT pipeline queries and match answers
-by ID; DoH sends one request at a time on each HTTP/1.1 keep-alive connection. A query left
-waiting when a server closes its connection is sent once more on another, as a resolver
-library would.
+the dashboard shows the pool: the HTTP version DoH speaks, connections opened and lost,
+queries re-sent, and any dropped because every connection was busy. TCP and DoT pipeline
+queries and match answers by ID. DoH over HTTP/2 multiplexes: a few connections carry every
+query, each on a stream of its own. Over HTTP/1.1 it sends one request at a time on each
+keep-alive connection, and opens more to keep up. A query left waiting when a server closes
+its connection, or that the server turned away unprocessed, is sent once more on another, as
+a resolver library would.
 
-* **HTTP/1.1 only.** HTTP/2 is not in Python's standard library. A service that insists on
-  it answers `505` (Quad9 does), and the preflight check says so; test it over DoT.
+* **HTTP/2 when the server offers it.** The TLS handshake decides, as it does for a
+  browser, so a run measures what browsers get. `--http-version 1.1` tests the older path
+  (Quad9 refuses it with `505`, and the preflight check says so), and `--http-version 2`
+  fails at once if the server will not agree to HTTP/2.
 * **On Windows, a root certificate may not be there yet.** Windows downloads root
   certificates the first time something needs one, and Python only sees the ones already
   downloaded. If a check fails with "does not lead to a root this machine trusts", open
   `https://<host>/` once in a browser and run it again.
 * **The mock has no certificate.** `--mock --transport tls` rehearses DoT as TCP and
-  `--mock --transport https` rehearses DoH over plain HTTP; the TLS itself is exercised only
-  against a real server.
+  `--mock --transport https` rehearses DoH over plain HTTP: HTTP/1.1, or HTTP/2 with
+  `--http-version 2` (h2c). The TLS itself is exercised only against a real server.
 
 ## Deployment checks
 
@@ -610,6 +615,13 @@ really admit its scripts.
 against small servers that misbehave on purpose: one hangs up in the middle of a pipeline,
 another retires every connection after one answer. It also feeds the HTTP parser every
 response split at every byte.
+
+`tests/test_http2.py` checks HPACK against every example in RFC 7541 and against headers
+recorded from Quad9 and Google, then runs the HTTP/2 client against a server that answers
+out of order, splits its headers, pads, sends more than a flow-control window, refuses
+streams, says GOAWAY in the middle of a run, allows two streams at a time, leaves streams
+unanswered, shrinks its header table and turns every new connection away. It also checks
+that an h2c client that stops reading cannot stall the mock.
 
 `tests/test_cli.py` covers the command surface and the safety guards, and exists
 because two bugs were only ever visible end to end: `serve --mock` silently ignored

@@ -1045,6 +1045,7 @@ class RunController:
             samples=samples,
             verify=self.config.tls_verify,
             ca_file=self.config.ca_file,
+            http_version=self.config.http_version,
         )
 
         def progress(check_id: str) -> None:
@@ -1335,6 +1336,7 @@ class _Handler(BaseHTTPRequestHandler):
             "target": cfg.target,
             "transport": cfg.transport,
             "tls_verify": cfg.tls_verify,
+            "http_version": cfg.http_version,
             "connections": cfg.connections,
             "mode": cfg.mode,
             "personas": cfg.personas,

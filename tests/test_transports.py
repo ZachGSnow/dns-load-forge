@@ -125,7 +125,7 @@ class TestHttpProblems(unittest.TestCase):
         self.assertEqual(http_problem(self.response(200)), "")
 
     def test_each_failure_says_what_to_do(self) -> None:
-        self.assertIn("HTTP/2", http_problem(self.response(505)))
+        self.assertIn("--http-version", http_problem(self.response(505)))
         self.assertIn("check the URL", http_problem(self.response(404)))
         self.assertIn("not a DNS message", http_problem(self.response(200, "text/html")))
         self.assertIn("empty", http_problem(self.response(200, body=b"")))
@@ -277,6 +277,52 @@ class TestMockTransports(MockCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(pk.decode_message(response.read()).qid, qid)
         connection.close()
+
+    def test_the_doh_port_also_speaks_http2(self) -> None:
+        """h2c with prior knowledge (RFC 9113 section 3.3), written byte by byte
+        so it leans on none of the code it tests.  Before HTTP/2, the mock
+        answered the preface with an HTTP/1.1 error page."""
+        query, qid = pk.encode_query("example.org", "A")
+
+        def frame(kind: int, flags: int, stream: int, payload: bytes = b"") -> bytes:
+            return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+        def literal(name: bytes, value: bytes) -> bytes:
+            return name + bytes([len(value)]) + value  # without indexing, no Huffman
+
+        # HPACK (RFC 7541): :method POST and :scheme http from the static table
+        # (3 and 6), then :authority (1), :path (4) and content-type (31, which
+        # is 15 and then 16 past the 4-bit prefix) named from it, values literal.
+        block = (
+            b"\x83\x86"
+            + literal(b"\x01", b"mock.test")
+            + literal(b"\x04", b"/dns-query")
+            + literal(b"\x0f\x10", b"application/dns-message")
+        )
+        opening = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0) + frame(1, 0x4, 1, block) + frame(0, 0x1, 1, query)
+
+        def last_word(kind: int, flags: int, stream: int) -> bool:  # END_STREAM, RST_STREAM or GOAWAY
+            return kind == 7 or (stream == 1 and (kind == 3 or (kind in (0, 1) and flags & 0x1 != 0)))
+
+        frames: list[tuple[int, int, int, bytes]] = []
+        try:
+            with socket.create_connection((self.mock.host, self.mock.doh_port), timeout=5) as sock:
+                sock.sendall(opening)
+                reader = sock.makefile("rb")
+                while not frames or not last_word(*frames[-1][:3]):
+                    head = reader.read(9)
+                    if not frames:
+                        self.assertEqual(head[3:5], b"\x04\x00", f"the preface is answered with SETTINGS, not {head!r}")
+                    self.assertEqual(len(head), 9, f"the connection ended early, after {frames}")
+                    payload = reader.read(int.from_bytes(head[:3], "big"))
+                    frames.append((head[3], head[4], int.from_bytes(head[5:9], "big"), payload))
+        except OSError as exc:
+            self.fail(f"the mock did not speak HTTP/2: {exc!r}")
+        self.assertEqual(frames[0][2], 0, "SETTINGS belong to the connection")
+        [(_, _, _, headers)] = [f for f in frames if f[0] == 1 and f[2] == 1]
+        self.assertEqual(headers[:1], b"\x88", "indexed :status 200")
+        body = b"".join(f[3] for f in frames if f[0] == 0 and f[2] == 1)
+        self.assertEqual(pk.decode_message(body).qid, qid)
 
     def test_a_wrong_path_is_explained(self) -> None:
         ok, why = probe(self.endpoint("http", path="/wrong"))
@@ -481,7 +527,9 @@ class TestTargetsAndCommandLine(unittest.TestCase):
     def test_a_short_name_means_the_plain_service(self) -> None:
         targets = load_targets(None)
         self.assertEqual(find_target("familyshield", targets).transport, "udp")
+        self.assertEqual(find_target("quad9", targets).name, "Quad9")
         self.assertEqual(find_target("quad9 dot", targets).name, "Quad9 over DoT")
+        self.assertEqual(find_target("quad9 doh", targets).name, "Quad9 over DoH")
         self.assertEqual(find_target("cloudflare family doh", targets).name, "Cloudflare Family over DoH")
         with self.assertRaises(ValueError):
             find_target("cloudflare", targets)

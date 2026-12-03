@@ -141,6 +141,8 @@ export interface Verdict {
 
 /** The connection pool of a TCP, DoT or DoH run (absent for UDP). */
 export interface Connections {
+  /** What a DoH run's connections speak: "HTTP/2" or "HTTP/1.1". */
+  protocol?: string
   open?: number
   opened?: number
   closed?: number
@@ -314,6 +316,8 @@ export interface ConfigPayload {
   target?: string
   transport?: Transport
   tls_verify?: boolean
+  /** DoH's HTTP version setting: "auto", "1.1" or "2". */
+  http_version?: "auto" | "1.1" | "2"
   connections?: number
   mode?: string
   personas?: number

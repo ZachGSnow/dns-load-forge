@@ -11,23 +11,28 @@ Two halves:
 
 * :func:`exchange` and :func:`probe` send one query and wait, with plain sockets.
   The preflight check and the deployment checks use them.
-* :class:`StreamChannel` (TCP, DoT) and :class:`HttpChannel` (DoH) carry a run's
-  traffic.  Each stands where the engine's UDP socket stands -- the same
-  ``pending`` table, the same ``transport.sendto`` -- over a pool of connections.
+* :class:`StreamChannel` (TCP, DoT), :class:`Http2Channel` (DoH over HTTP/2) and
+  :class:`HttpChannel` (DoH over HTTP/1.1) carry a run's traffic.  Each stands
+  where the engine's UDP socket stands -- the same ``pending`` table, the same
+  ``transport.sendto`` -- over a pool of connections.
 
 Connections are opened before the first query, so a handshake is never counted as
 latency.  TCP and DoT pipeline queries on every connection and match answers by
 ID: servers answer in whatever order they finish (Quad9, Google and Cloudflare all
 answered a pipelined batch out of order when this was checked on 2026-11-26).
-DoH sends one request at a time on each keep-alive connection, because HTTP/1.1
-answers strictly in order and one slow lookup would hold up every answer behind
-it; the pool starts with room for a page load's whole burst.  When every
-connection is busy the query is dropped and counted, like any sender-side limit,
-and the pool grows.  A query left waiting when a server closes its connection is
-sent again once on another, as a resolver library would.
 
-HTTP/2, which some DoH services insist on (Quad9 answers HTTP/1.1 with 505), is not
-in the standard library, so it is not spoken here; DoT reaches those services.
+DoH speaks HTTP/2 when the server offers it in the TLS handshake (ALPN), as
+browsers do, and some services speak nothing else (Quad9 answers HTTP/1.1 with
+505).  HTTP/2 carries many requests at once on each connection, one per stream,
+so a few connections do; the protocol itself is in :mod:`.http2`, as the standard
+library has none.  Over HTTP/1.1 a connection carries one request at a time,
+because HTTP/1.1 answers strictly in order and one slow lookup would hold up
+every answer behind it, so that pool starts with room for a page load's whole
+burst.  When every connection is busy the query is dropped and counted, like any
+sender-side limit, and the pool grows.  A query left waiting when a server closes
+its connection, or that the server says it never read (a refused stream, or one
+above a GOAWAY's last stream), is sent again once on another, as a resolver
+library would.
 """
 
 from __future__ import annotations
@@ -42,26 +47,29 @@ import struct
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
-from . import __version__
+from . import __version__, http2
 from .packets import DNSError, decode_message, encode_query
-from .spec import DEFAULT_PORTS, TRANSPORT_LABELS, TRANSPORTS, endpoint_label
+from .spec import DEFAULT_PORTS, HTTP_VERSIONS, TRANSPORT_LABELS, TRANSPORTS, endpoint_label
 
 __all__ = [
     "Endpoint",
+    "Http2Channel",
     "HttpChannel",
     "HttpResponse",
     "HttpResponseParser",
     "QueryIds",
     "StreamChannel",
     "TransportError",
+    "chosen_http_version",
     "describe_error",
     "exchange",
     "http_problem",
     "is_loopback",
     "make_channel",
+    "negotiate_http_version",
     "parse_doh_url",
     "pool_size",
     "probe",
@@ -72,8 +80,14 @@ UNLIMITED = 1 << 30
 
 #: Connections per sending thread for TCP and DoT, which pipeline.
 DEFAULT_STREAM_CONNECTIONS = 4
-#: A DoH pool starts sized for the rate and grows to this when it runs short.
+#: A DoH pool over HTTP/1.1 starts sized for the rate and grows to this when it runs short.
 MAX_HTTP_CONNECTIONS = 256
+#: HTTP/2 connections per sending thread, each carrying many queries at once;
+#: the pool grows to the second number when the server's stream limit binds.
+DEFAULT_HTTP2_CONNECTIONS = 4
+MAX_HTTP2_CONNECTIONS = 32
+
+USER_AGENT = f"DNS-Load-Forge/{__version__}"
 
 _MAX_HEAD = 16 * 1024
 #: Larger than any DNS message; an error page can be long, an answer cannot.
@@ -139,10 +153,14 @@ class Endpoint:
     path: str = "/dns-query"
     verify: bool = True
     ca_file: str = ""
+    #: DoH only: ``auto``, ``1.1`` or ``2`` (see :data:`~dnsloadforge.spec.HTTP_VERSIONS`).
+    http_version: str = "auto"
 
     def __post_init__(self) -> None:
         if self.transport not in TRANSPORTS:
             raise ValueError(f"unknown transport {self.transport!r}; choose from {', '.join(TRANSPORTS)}")
+        if self.http_version not in HTTP_VERSIONS:
+            raise ValueError(f"unknown HTTP version {self.http_version!r}; choose from {', '.join(HTTP_VERSIONS)}")
 
     @classmethod
     def from_config(cls, config) -> "Endpoint":
@@ -155,6 +173,7 @@ class Endpoint:
             path=config.doh_path,
             verify=config.tls_verify,
             ca_file=config.ca_file,
+            http_version=getattr(config, "http_version", "auto"),
         )
 
     @property
@@ -169,9 +188,28 @@ class Endpoint:
     def label(self) -> str:
         return endpoint_label(self.transport, self.server, self.port, self.tls_name, self.path)
 
+    @property
+    def scheme(self) -> str:
+        return "https" if self.transport == "https" else "http"
+
+    @property
+    def authority(self) -> str:
+        """The DoH ``Host`` (HTTP/1.1) or ``:authority`` (HTTP/2)."""
+        host = self.host_name
+        shown = f"[{host}]" if ":" in host else host
+        if self.port != DEFAULT_PORTS.get(self.transport):
+            shown += f":{self.port}"
+        return shown
+
+    def alpn_protocols(self) -> list[str]:
+        """What DoH offers in the TLS handshake: HTTP/2 first, as browsers do,
+        unless a version is forced."""
+        return {"1.1": ["http/1.1"], "2": ["h2"]}.get(self.http_version, ["h2", "http/1.1"])
+
     def ssl_context(self) -> ssl.SSLContext | None:
         """TLS 1.2 or later (RFC 8310), the system's roots or ``ca_file``, and
-        HTTP/1.1 offered by ALPN for DoH.  ``None`` for the plain transports."""
+        for DoH the HTTP versions offered by ALPN.  ``None`` for the plain
+        transports."""
         if not self.encrypted:
             return None
         try:
@@ -183,7 +221,7 @@ class Endpoint:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         if self.transport == "https":
-            context.set_alpn_protocols(["http/1.1"])
+            context.set_alpn_protocols(self.alpn_protocols())
         return context
 
 
@@ -241,14 +279,10 @@ def describe_error(endpoint: Endpoint, exc: BaseException | None) -> str:
 
 def http_request_head(endpoint: Endpoint) -> bytes:
     """A DoH POST up to its length, which is the only part that changes."""
-    host = endpoint.host_name
-    shown = f"[{host}]" if ":" in host else host
-    if endpoint.port != DEFAULT_PORTS[endpoint.transport]:
-        shown += f":{endpoint.port}"
     return (
         f"POST {endpoint.path} HTTP/1.1\r\n"
-        f"Host: {shown}\r\n"
-        f"User-Agent: DNS-Load-Forge/{__version__}\r\n"
+        f"Host: {endpoint.authority}\r\n"
+        f"User-Agent: {USER_AGENT}\r\n"
         "Accept: application/dns-message\r\n"
         "Content-Type: application/dns-message\r\n"
         "Content-Length: "
@@ -283,8 +317,8 @@ def http_problem(response: HttpResponse) -> str:
         return ""
     if response.status == 505:
         return (
-            "HTTP 505: the server only speaks HTTP/2, and this tool speaks HTTP/1.1 "
-            "(test the service over DNS over TLS if it offers it)"
+            "HTTP 505: the server does not take HTTP/1.1; let the tool speak HTTP/2 "
+            "(--http-version auto, or 2 for plain HTTP)"
         )
     if response.status == 404:
         return "HTTP 404: there is no DoH endpoint at this path; check the URL"
@@ -485,11 +519,77 @@ def _exchange_http(sock: socket.socket, endpoint: Endpoint, query: bytes) -> byt
             return response.body
 
 
+def _no_http2(endpoint: Endpoint, chosen: str | None) -> str:
+    return (
+        f"{endpoint.host_name} did not agree to HTTP/2 in the TLS handshake (ALPN chose "
+        f"{chosen or 'nothing'}); try --http-version 1.1"
+    )
+
+
+def _http2_failure(exc: http2.H2Error) -> str:
+    if exc.code == http2.HTTP_1_1_REQUIRED:
+        return str(exc)  # an HTTP/1.x server: the message says so
+    return f"the HTTP/2 connection failed: {exc} ({http2.error_name(exc.code)})"
+
+
+def chosen_http_version(endpoint: Endpoint, alpn: str | None, *, tls: bool) -> str:
+    """``"2"`` or ``"1.1"``: what a DoH connection speaks.  Over TLS the server
+    chose in the handshake (``alpn``); over plain HTTP nothing is chosen, and only
+    a forced ``2`` speaks HTTP/2 (h2c with prior knowledge).  Raises
+    :class:`TransportError` when HTTP/2 was forced and the server did not agree."""
+    if tls:
+        if alpn == "h2":
+            return "2"
+        if endpoint.http_version == "2":
+            raise TransportError(_no_http2(endpoint, alpn), retry=False)
+        return "1.1"
+    return "2" if endpoint.http_version == "2" else "1.1"
+
+
+def _send_quietly(sock: socket.socket, data: bytes) -> None:
+    try:
+        if data:
+            sock.sendall(data)
+    except OSError:
+        pass
+
+
+def _exchange_http2(sock: socket.socket, endpoint: Endpoint, query: bytes) -> bytes:
+    connection = http2.ClientConnection(endpoint.authority, endpoint.path, scheme=endpoint.scheme, user_agent=USER_AGENT)
+    connection.initiate()
+    # Sent with the preface, before the server's SETTINGS: one stream is always allowed.
+    stream_id = connection.request(query)
+    sock.sendall(connection.data_to_send())
+    while True:
+        chunk = sock.recv(65535)
+        if not chunk:
+            raise TransportError("the server closed the connection before answering")
+        try:
+            events = connection.receive(chunk)
+        except http2.H2Error as exc:
+            _send_quietly(sock, connection.data_to_send())
+            raise TransportError(_http2_failure(exc), retry=False) from None
+        for event in events:
+            if getattr(event, "stream_id", None) != stream_id:
+                continue
+            if isinstance(event, http2.StreamEnded):
+                raise TransportError(event.reason, retry=event.unprocessed)
+            connection.close()
+            _send_quietly(sock, connection.data_to_send())
+            response = HttpResponse(event.status, "", event.headers, event.body)
+            problem = http_problem(response)
+            if problem:
+                raise TransportError(problem, retry=response.status >= 500)
+            return response.body
+        sock.sendall(connection.data_to_send())
+
+
 def exchange(endpoint: Endpoint, query: bytes, timeout: float = 2.0) -> bytes:
     """Send one query and return the answer's bytes, or raise
     :class:`TransportError` saying why there is none.  Over UDP an answer with
     another ID is skipped, as a resolver library would; each of the others opens
-    a connection for this one query."""
+    a connection for this one query, and DoH speaks HTTP/2 on it when the TLS
+    handshake chose it (or ``http_version`` is ``2``)."""
     try:
         if endpoint.transport == "udp":
             return _exchange_udp(endpoint, query, timeout)
@@ -498,6 +598,10 @@ def exchange(endpoint: Endpoint, query: bytes, timeout: float = 2.0) -> bytes:
                 sock.sendall(struct.pack("!H", len(query)) + query)
                 (length,) = struct.unpack("!H", _recv_exact(sock, 2))
                 return _recv_exact(sock, length)
+            tls = isinstance(sock, ssl.SSLSocket)
+            alpn = sock.selected_alpn_protocol() if tls else None
+            if chosen_http_version(endpoint, alpn, tls=tls) == "2":
+                return _exchange_http2(sock, endpoint, query)
             return _exchange_http(sock, endpoint, query)
     except TransportError:
         raise
@@ -552,15 +656,19 @@ class QueryIds:
         """``count`` queries were dropped because :meth:`room` ran out."""
 
 
-def pool_size(config, channels: int = 1, shard_count: int = 1, burst: int = 24) -> tuple[int, int]:
+def pool_size(
+    config, channels: int = 1, shard_count: int = 1, burst: int = 24, *, http2: bool = False
+) -> tuple[int, int]:
     """``(size, grow_to)`` for each of a shard's channels.
 
     ``config.connections`` fixes the pool.  Otherwise TCP and DoT, which pipeline,
-    use a few connections.  DoH carries one request per connection at a time, and
-    a page load fires up to ``burst`` lookups at once (the engine's MAX_BURST), so
-    its pool starts with room for a whole burst, or a fifth of a second of queries
-    when that is more, and grows when it runs short.  A pool of four dropped a
-    third of a 20-qps run against real DoH services, all of it in bursts.
+    use a few connections, and so does DoH over HTTP/2, which carries a server's
+    whole stream limit (100 or more) on each and grows when that binds.  DoH over
+    HTTP/1.1 carries one request per connection at a time, and a page load fires
+    up to ``burst`` lookups at once (the engine's MAX_BURST), so its pool starts
+    with room for a whole burst, or a fifth of a second of queries when that is
+    more, and grows when it runs short.  A pool of four dropped a third of a
+    20-qps run against real DoH services, all of it in bursts.
     """
     channels = max(1, channels)
     if config.connections > 0:
@@ -569,6 +677,9 @@ def pool_size(config, channels: int = 1, shard_count: int = 1, burst: int = 24) 
     if config.transport in ("tcp", "tls"):
         size = max(1, DEFAULT_STREAM_CONNECTIONS // channels)
         return size, size
+    if http2:
+        size = max(1, DEFAULT_HTTP2_CONNECTIONS // channels)
+        return size, max(size, MAX_HTTP2_CONNECTIONS // channels)
     rate = config.target_qps / max(1, shard_count)
     size = max(1, min(64, max(burst, math.ceil(rate * 0.2))) // channels)
     return size, max(size, MAX_HTTP_CONNECTIONS // channels)
@@ -579,6 +690,8 @@ class _Channel(QueryIds):
 
     #: How often the pool is looked after: reconnects, connections that went quiet.
     TICK_S = 0.25
+    #: What the connections speak, for the statistics (DoH only).
+    PROTOCOL = ""
 
     def __init__(
         self,
@@ -624,17 +737,21 @@ class _Channel(QueryIds):
         """Open the pool before the first query.  Raises :class:`TransportError`,
         with the reason, when not one connection can be made."""
         results = await asyncio.gather(*(self._open_one() for _ in range(self.size)), return_exceptions=True)
-        if not self.connections:
+        if not self._started(results):
             error = next((r for r in results if isinstance(r, BaseException)), None)
             raise TransportError(describe_error(self.endpoint, error), retry=False)
         self._spawn(self._maintain())
+
+    def _started(self, results: list) -> bool:
+        """Whether the run can start, given what each opening came to."""
+        return bool(self.connections)
 
     async def _open_one(self) -> None:
         loop = asyncio.get_running_loop()
         tls = self._context is not None
         self._connecting += 1
         try:
-            await asyncio.wait_for(
+            _transport, protocol = await asyncio.wait_for(
                 loop.create_connection(
                     self._new_connection,
                     self.endpoint.server,
@@ -646,6 +763,7 @@ class _Channel(QueryIds):
                 ),
                 timeout=self._connect_timeout + 1.0,
             )
+            await self._handshake(protocol)
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
@@ -658,9 +776,17 @@ class _Channel(QueryIds):
             self._connecting -= 1
         self._failures = 0
 
+    async def _handshake(self, protocol) -> None:
+        """Wait until a new connection can carry queries.  The TLS handshake is
+        already done; HTTP/2 also waits for the server's SETTINGS."""
+
+    def _usable(self) -> int:
+        """Connections that take new queries."""
+        return len(self.connections)
+
     async def _reopen(self) -> None:
-        if self._closing or len(self.connections) + self._connecting >= self.size:
-            return
+        if self._closing or self._usable() + self._connecting >= self.size or time.monotonic() < self._retry_at:
+            return  # enough are open, or waiting after a failure: the maintainer tries again
         try:
             await self._open_one()
         except asyncio.CancelledError:
@@ -679,7 +805,7 @@ class _Channel(QueryIds):
             now = time.monotonic()
             self._retried.intersection_update(self.pending)
             self._tend(now)
-            missing = self.size - len(self.connections) - self._connecting
+            missing = self.size - self._usable() - self._connecting
             if missing > 0 and now >= self._retry_at:
                 for _ in range(min(missing, 4)):
                     self._spawn(self._reopen())
@@ -688,7 +814,7 @@ class _Channel(QueryIds):
 
     def _opened(self, connection) -> None:
         self.connections.append(connection)
-        self.engine.stats.on_connection(opened=1)
+        self.engine.stats.on_connection(opened=1, protocol=self.PROTOCOL)
         if self._closing:
             connection.transport.abort()
 
@@ -938,6 +1064,8 @@ class HttpChannel(_Channel):
     """DNS over HTTPS (RFC 8484): POSTs over HTTP/1.1 keep-alive connections, one
     request at a time on each."""
 
+    PROTOCOL = "HTTP/1.1"
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._idle: deque[_HttpConnection] = deque()
@@ -1015,11 +1143,479 @@ class HttpChannel(_Channel):
                 connection.transport.abort()
 
 
+def _retrieve(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+class _Http2Connection(asyncio.Protocol):
+    """One HTTP/2 connection, carrying many DoH requests at once, one per stream."""
+
+    def __init__(self, channel: "Http2Channel") -> None:
+        self.channel = channel
+        self.transport: asyncio.Transport | None = None
+        endpoint = channel.endpoint
+        self.h2 = http2.ClientConnection(
+            endpoint.authority,
+            endpoint.path,
+            scheme=endpoint.scheme,
+            user_agent=USER_AGENT,
+            connection_window=channel.CONNECTION_WINDOW,
+            stream_window=channel.STREAM_WINDOW,
+        )
+        #: Settled when the server's SETTINGS arrive, or the connection ends first.
+        self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
+        # An opening cancelled as the run ends leaves nobody waiting on it; take
+        # its error here, or asyncio prints "Future exception was never retrieved".
+        self.ready.add_done_callback(_retrieve)
+        #: Each open stream's query ID; streams given up on are not here.
+        self.streams: dict[int, int] = {}
+        self.opened = False
+        #: How this connection ended has been weighed (Http2Channel._sent_away).
+        self.weighed = False
+        #: Takes no new queries (GOAWAY, or stream IDs used up); closes when empty.
+        self.draining = False
+        #: We said GOAWAY and are closing it (goodbye()).
+        self.leaving = False
+        self.paused = False
+        self.problem = ""
+        #: When this connection last made progress while streams were open.
+        self.waiting_since = 0.0
+
+    def connection_made(self, transport) -> None:  # type: ignore[override]
+        self.transport = transport
+        ssl_object = transport.get_extra_info("ssl_object")
+        if ssl_object is not None and ssl_object.selected_alpn_protocol() != "h2":
+            self.problem = _no_http2(self.channel.endpoint, ssl_object.selected_alpn_protocol())
+            transport.abort()
+            return
+        self.h2.initiate()
+        self.flush()
+
+    def data_received(self, data: bytes) -> None:
+        try:
+            events = self.h2.receive(data)
+        except http2.H2Error as exc:
+            self.problem = _http2_failure(exc)
+            self._deliver(exc.events)
+            self.flush()  # the GOAWAY
+            if self.transport is not None:
+                self.transport.close()
+            return
+        if not self.opened and self.h2.ready:
+            self.opened = True
+            if not self.ready.done():
+                self.ready.set_result(None)
+            self.channel._opened(self)
+        self._deliver(events)
+        self.flush()
+
+    def _deliver(self, events: list) -> None:
+        for event in events:
+            self.channel._event(self, event)
+        if events:
+            self.channel._settled(self)
+
+    def flush(self) -> None:
+        data = self.h2.data_to_send()
+        if data and self.transport is not None and not self.transport.is_closing():
+            self.transport.write(data)
+
+    def capacity(self) -> int:
+        if self.draining or self.paused or self.transport is None or self.transport.is_closing():
+            return 0
+        return self.h2.capacity
+
+    def request(self, packet: bytes) -> int:
+        stream_id = self.h2.request(packet)
+        self.flush()
+        return stream_id
+
+    def abandon(self, stream_id: int) -> None:
+        """Stop waiting on a stream, without a reset (``ClientConnection.abandon``)."""
+        self.streams.pop(stream_id, None)
+        self.h2.abandon(stream_id)
+
+    def goodbye(self) -> None:
+        """GOAWAY, then close once it is written."""
+        self.leaving = True
+        self.h2.close()
+        self.flush()
+        if self.transport is not None:
+            self.transport.close()
+
+    def eof_received(self) -> bool:
+        return False  # close our side as well
+
+    def pause_writing(self) -> None:
+        self.paused = True
+
+    def resume_writing(self) -> None:
+        self.paused = False
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.transport = None
+        if not self.opened:
+            # Never spoke HTTP/2: the opening fails, and that is counted there.
+            if not self.ready.done():
+                self.ready.set_exception(
+                    exc or TransportError(self.problem or "the server closed the connection before HTTP/2 began")
+                )
+            return
+        if self.leaving and not self.streams:
+            # Closed by us with nothing left on it: a reset or an abort on the way
+            # out (Windows reports one when the server has closed first) cost nothing.
+            exc = None
+        self.channel._lost(self, exc)
+
+
+class Http2Channel(_Channel):
+    """DNS over HTTPS (RFC 8484) over HTTP/2 (RFC 9113): queries multiplexed as
+    streams on a few connections, each answer matched to its query by stream.
+
+    A stream the server refused (REFUSED_STREAM), or that a GOAWAY says it never
+    read, is sent again once on another connection; when none has room it waits
+    for the one being opened.  A query the engine timed out is given up without a
+    reset (see ``ClientConnection.abandon``): its stream stays open until the
+    server ends it, and a connection with half its streams given up on is
+    replaced (a quarter, when a pool that cannot grow runs out of room), as is
+    one that runs out of stream IDs.  A connection the server sends away before
+    it has answered anything makes the next one wait, longer each time, rather
+    than open one handshake after another.
+    """
+
+    PROTOCOL = "HTTP/2"
+    #: Flow-control windows offered to the server (see :mod:`.http2`).
+    CONNECTION_WINDOW = http2.CONNECTION_WINDOW
+    STREAM_WINDOW = http2.STREAM_WINDOW
+    #: Queries held while the only connections are being opened (after a GOAWAY,
+    #: say), rather than failed for want of one.
+    QUEUE_WHILE_CONNECTING = 100
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        #: Each unanswered query's connection and stream, and its packet in case it must be re-sent.
+        self._where: dict[int, tuple[_Http2Connection, int, bytes]] = {}
+        #: Re-sends waiting for a connection with room: (query ID, packet).
+        self._waiting: deque[tuple[int, bytes]] = deque()
+        #: Connections turned away in a row (see _sent_away).
+        self._turned_away = 0
+
+    def _new_connection(self) -> asyncio.Protocol:
+        return _Http2Connection(self)
+
+    async def _handshake(self, protocol) -> None:
+        try:
+            await asyncio.wait_for(protocol.ready, timeout=self._connect_timeout)
+        except BaseException:
+            if protocol.transport is not None:
+                protocol.transport.abort()
+            raise
+
+    def _started(self, results: list) -> bool:
+        # A server that sends each connection away as soon as it opens spoke
+        # HTTP/2 all the same.  The run starts, the pool reopens with a growing
+        # wait (see _sent_away), and each query fails with the reason.
+        return bool(self.connections) or not all(isinstance(result, BaseException) for result in results)
+
+    def _usable(self) -> int:
+        return sum(1 for connection in self.connections if not connection.draining)
+
+    def _opened(self, connection) -> None:
+        super()._opened(connection)
+        self._send_waiting()
+
+    def room(self) -> int:
+        room = sum(connection.capacity() for connection in self.connections)
+        if room:
+            return room
+        if self._connecting and not self._usable():
+            return max(0, self.QUEUE_WHILE_CONNECTING - len(self._waiting))
+        return 0 if self.connections else UNLIMITED  # with none, sending fails and says why
+
+    def saturated(self, count: int) -> None:
+        self.engine.stats.on_connection(busy_drops=count)
+        if self.size < self.grow_to:
+            self.size += 1
+            if self._connecting < 4:
+                self._spawn(self._reopen())
+            return
+        # The pool cannot grow (--connections fixes it).  Streams given up on
+        # hold slots a replacement would have free, so replace the connection
+        # with the most of them, once they are a quarter of its limit.
+        connection = max(
+            (connection for connection in self.connections if not connection.draining),
+            key=lambda connection: len(connection.h2.abandoned),
+            default=None,
+        )
+        if connection is not None and 4 * len(connection.h2.abandoned) >= max(1, connection.h2.stream_limit):
+            self._retire(connection)
+
+    def _roomiest(self) -> _Http2Connection | None:
+        best, most = None, 0
+        for connection in self.connections:
+            room = connection.capacity()
+            if room > most:
+                best, most = connection, room
+        return best
+
+    def sendto(self, packet: bytes) -> None:
+        qid = (packet[0] << 8) | packet[1]
+        # An ID reused after its query timed out: forget the old query's stream,
+        # and any re-send of it still waiting, before the new query goes or waits.
+        # Otherwise the old query's late answer would be taken for the new one's.
+        self._give_up(qid)
+        if self._waiting:
+            self._waiting = deque(item for item in self._waiting if item[0] != qid)
+        connection = self._roomiest()
+        if connection is None:
+            if self._connecting and not self._usable() and len(self._waiting) < self.QUEUE_WHILE_CONNECTING:
+                self._waiting.append((qid, packet))  # sent when the connection opens
+                return
+            raise TransportError(self._down_reason())
+        self._send_on(connection, qid, packet)
+
+    def _send_on(self, connection: _Http2Connection, qid: int, packet: bytes) -> None:
+        if not connection.streams:
+            connection.waiting_since = time.monotonic()
+        stream_id = connection.request(packet)
+        connection.streams[stream_id] = qid
+        self._where[qid] = (connection, stream_id, packet)
+        if connection.h2.exhausted:
+            self._retire(connection)
+
+    def _give_up(self, qid: int) -> None:
+        """Stop waiting on ``qid``'s stream: its query timed out, or its ID is in
+        use again.  The stream is not reset.  A connection with half its stream
+        limit given up on is replaced, and one already going away closes once
+        nothing it carries is wanted."""
+        entry = self._where.pop(qid, None)
+        if entry is None:
+            return
+        connection = entry[0]
+        connection.abandon(entry[1])
+        if connection.draining:
+            if not connection.streams and not connection.h2.closed:
+                connection.goodbye()
+        elif 2 * len(connection.h2.abandoned) >= max(1, connection.h2.stream_limit):
+            self._retire(connection)
+
+    def _retire(self, connection: _Http2Connection) -> None:
+        """No new queries on ``connection``; it closes once its answers are in,
+        and a new one takes its place."""
+        if connection.draining:
+            return
+        connection.draining = True
+        connection.weighed = True  # a GOAWAY is weighed before this; our own retiring says nothing of the server
+        if not connection.streams:
+            connection.goodbye()
+        if not self._closing:
+            self._spawn(self._reopen())
+
+    def _sent_away(self, connection: _Http2Connection) -> None:
+        """Weigh how the server ended ``connection`` (a GOAWAY, or a close).  One
+        that ended before it answered anything was turned away: a server at its
+        connection limit, shedding load or restarting does that to each new
+        connection.  The next one waits, 0.2 s and then longer each time, up to
+        2 s, until one answers."""
+        if connection.weighed or self._closing:
+            return
+        connection.weighed = True
+        if connection.h2.responses:
+            return
+        self.last_error = connection.problem or "the server sent a new connection away before it answered anything"
+        self._turned_away += 1
+        wait = min(2.0, 0.1 * 2 ** min(self._turned_away, 5))
+        self._retry_at = max(self._retry_at, time.monotonic() + wait)
+
+    def _lost(self, connection, exc: BaseException | None) -> None:
+        self._sent_away(connection)
+        super()._lost(connection, exc)
+
+    def _resend(self, packet: bytes) -> bool:
+        if self._closing:
+            return False
+        qid = (packet[0] << 8) | packet[1]
+        connection = self._roomiest()
+        if connection is not None:
+            self._send_on(connection, qid, packet)
+        else:
+            # Sent when a connection opens or frees a stream, unless the engine
+            # times the query out first.
+            self._waiting.append((qid, packet))
+            self._spawn(self._reopen())
+        return True
+
+    def _send_waiting(self) -> None:
+        while self._waiting:
+            qid, packet = self._waiting[0]
+            if qid not in self.pending or qid in self._where:
+                self._waiting.popleft()
+                continue
+            connection = self._roomiest()
+            if connection is None:
+                return
+            self._waiting.popleft()
+            self._send_on(connection, qid, packet)
+
+    # -- what the connections report ------------------------------------
+
+    def _event(self, connection: _Http2Connection, event) -> None:
+        if isinstance(event, http2.Response):
+            self._answered(connection, event)
+        elif isinstance(event, http2.StreamEnded):
+            self._ended(connection, event)
+        elif isinstance(event, http2.GoAway):
+            if event.code != http2.NO_ERROR:
+                connection.problem = f"the server ended a connection with GOAWAY ({http2.error_name(event.code)})"
+            self._sent_away(connection)
+            self._retire(connection)
+
+    def _settled(self, connection: _Http2Connection) -> None:
+        """After a batch of events: close a drained connection, send what waits."""
+        if connection.draining and not connection.streams and not connection.h2.closed:
+            connection.goodbye()
+        if self._waiting:
+            self._send_waiting()
+
+    def _take(self, connection: _Http2Connection, stream_id: int) -> tuple[int, bytes] | None:
+        qid = connection.streams.pop(stream_id, None)
+        if qid is None:
+            return None
+        connection.waiting_since = time.monotonic()
+        entry = self._where.get(qid)
+        if entry is None or entry[0] is not connection or entry[1] != stream_id:
+            return None
+        del self._where[qid]
+        return qid, entry[2]
+
+    def _answered(self, connection: _Http2Connection, event: http2.Response) -> None:
+        self._turned_away = 0  # the server takes connections
+        taken = self._take(connection, event.stream_id)
+        if taken is None:
+            return
+        qid = taken[0]
+        response = HttpResponse(event.status, "", event.headers, event.body)
+        problem = http_problem(response)
+        if problem:
+            self.last_error = problem
+            self.engine.stats.on_connection(error=problem)
+            self.engine._fail_queries(self, [qid])
+            return
+        # The stream says which query this answers, whatever ID the server wrote
+        # in it (RFC 8484 lets a client send ID 0; some servers echo it).
+        body = bytearray(event.body)
+        body[0], body[1] = qid >> 8, qid & 0xFF
+        self.engine._handle_response(self, bytes(body))
+
+    def _ended(self, connection: _Http2Connection, event: http2.StreamEnded) -> None:
+        taken = self._take(connection, event.stream_id)
+        if taken is None:
+            return
+        qid, packet = taken
+        if qid not in self.pending:
+            return  # already timed out
+        if event.unprocessed and qid not in self._retried and self._resend(packet):
+            self._retried.add(qid)
+            self.engine.stats.on_connection(retried=1)
+            return
+        self.last_error = event.reason
+        self.engine.stats.on_connection(error=event.reason)
+        self.engine._fail_queries(self, [qid])
+
+    def _stranded(self, connection) -> list[tuple[int, bytes]]:
+        stranded = []
+        for stream_id, qid in connection.streams.items():
+            entry = self._where.get(qid)
+            if entry is not None and entry[0] is connection and entry[1] == stream_id:
+                del self._where[qid]
+                stranded.append((qid, entry[2]))
+        connection.streams.clear()
+        return stranded
+
+    def _tend(self, now: float) -> None:
+        # Give up the streams of queries the engine has timed out.
+        for qid in [qid for qid in self._where if qid not in self.pending]:
+            self._give_up(qid)
+        if self._waiting:
+            self._waiting = deque(item for item in self._waiting if item[0] in self.pending)
+        # A connection that stopped answering keeps swallowing its share of the
+        # traffic; replace it, and say so.
+        limit = max(2.0 * self.timeout, 2.0)
+        for connection in list(self.connections):
+            if connection.transport is None:
+                continue
+            if connection.streams and now - connection.waiting_since > limit:
+                connection.problem = f"a connection gave no answers for {limit:g}s and was replaced"
+                connection.transport.abort()
+            elif connection.draining and not connection.streams and not connection.h2.closed:
+                connection.goodbye()
+        self._send_waiting()
+
+    def close(self) -> None:
+        if not self._closing:
+            for connection in self.connections:
+                connection.h2.close()  # GOAWAY: written before the close below
+                connection.flush()
+        super().close()
+
+
+async def negotiate_http_version(endpoint: Endpoint, source_ip: str = "", timeout: float = 5.0) -> str:
+    """``"2"`` or ``"1.1"``: what a DoH run to ``endpoint`` speaks.
+
+    A forced version is taken as it is.  Otherwise one TLS handshake asks the
+    server, offering HTTP/2 first by ALPN as a browser does, and the run's pool
+    is built for the answer.  Plain HTTP has no handshake to ask in, and stays
+    on HTTP/1.1 unless ``2`` is forced (h2c with prior knowledge).  Raises
+    :class:`TransportError` when the server cannot be reached."""
+    if endpoint.http_version in ("1.1", "2"):
+        return endpoint.http_version
+    if endpoint.transport != "https":
+        return "1.1"
+    loop = asyncio.get_running_loop()
+    try:
+        transport, _protocol = await asyncio.wait_for(
+            loop.create_connection(
+                asyncio.Protocol,
+                endpoint.server,
+                endpoint.port,
+                ssl=endpoint.ssl_context(),
+                server_hostname=endpoint.host_name,
+                ssl_handshake_timeout=timeout,
+                local_addr=(source_ip, 0) if source_ip else None,
+            ),
+            timeout=timeout + 1.0,
+        )
+    except (asyncio.CancelledError, TransportError):
+        raise
+    except BaseException as exc:
+        raise TransportError(describe_error(endpoint, exc), retry=False) from exc
+    ssl_object = transport.get_extra_info("ssl_object")
+    alpn = ssl_object.selected_alpn_protocol() if ssl_object is not None else None
+    transport.close()
+    return chosen_http_version(endpoint, alpn, tls=True)
+
+
 def make_channel(
-    engine, config, index: int, source_ip: str = "", *, channels: int = 1, shard_count: int = 1, burst: int = 24
+    engine,
+    config,
+    index: int,
+    source_ip: str = "",
+    *,
+    channels: int = 1,
+    shard_count: int = 1,
+    burst: int = 24,
+    http_version: str = "",
 ) -> _Channel:
-    """The connection pool that carries ``config``'s traffic from ``source_ip``."""
+    """The connection pool that carries ``config``'s traffic from ``source_ip``.
+    For DoH, ``http_version`` is what :func:`negotiate_http_version` found;
+    empty means a forced version, else HTTP/1.1."""
     endpoint = Endpoint.from_config(config)
-    size, grow_to = pool_size(config, channels, shard_count, burst)
-    kind = HttpChannel if config.transport in ("https", "http") else StreamChannel
+    if config.transport not in ("https", "http"):
+        size, grow_to = pool_size(config, channels, shard_count, burst)
+        return StreamChannel(engine, endpoint, index, source_ip, size=size, grow_to=grow_to, timeout=config.timeout_s)
+    version = http_version or ("2" if endpoint.http_version == "2" else "1.1")
+    endpoint = replace(endpoint, http_version=version)
+    size, grow_to = pool_size(config, channels, shard_count, burst, http2=version == "2")
+    kind = Http2Channel if version == "2" else HttpChannel
     return kind(engine, endpoint, index, source_ip, size=size, grow_to=grow_to, timeout=config.timeout_s)

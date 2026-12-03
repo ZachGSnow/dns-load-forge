@@ -162,6 +162,7 @@ class TestServedPage(unittest.TestCase):
         status, _headers, body = self.get("/api/config")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["version"], __version__)
+        self.assertEqual(json.loads(body)["http_version"], "auto")
 
 
 if __name__ == "__main__":

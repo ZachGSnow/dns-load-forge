@@ -197,10 +197,14 @@ def _figures(summary: dict, snapshot: dict) -> str:
 def _settings(config, snapshot: dict, lists: dict | None, achieved_qps: float | None) -> str:
     run = snapshot.get("run", {})
     elapsed = float(run.get("elapsed_s") or 0.0)
+    transport = TRANSPORT_LABELS.get(config.transport, config.transport)
+    protocol = (snapshot.get("connections") or {}).get("protocol")
+    if protocol:  # DoH: the HTTP version the server agreed to
+        transport += f" over {protocol}"
     rows = [
         ("Target", f"{_e(config.target_name or config.target)}"),
         ("Endpoint", f'<span class="mono">{_e(config.target)}</span>'),
-        ("Transport", _e(TRANSPORT_LABELS.get(config.transport, config.transport))),
+        ("Transport", _e(transport)),
         ("Started", _e(_when(run.get("started_at")))),
         ("Ran for", _e(_duration(elapsed))),
         (
