@@ -121,6 +121,44 @@ class TestIngestSemantics(AggregatorCase):
         self.assertEqual(snapshot["rcodes"]["TIMEOUT"], 1)
         self.assertEqual(snapshot["rcodes"]["ERROR"], 1)
 
+    def test_a_failure_with_no_answer_adds_no_latency(self) -> None:
+        """Regression: a query that failed without an answer counted as a 0 ms answer,
+        so a target that answered nothing showed a p95 of 0.5 ms.  A SERVFAIL is an
+        answer, and its latency counts."""
+        self.send(3)
+        self.result(outcome=Outcome.ERROR.value, rcode=RCODE_ERROR, latency_ms=0.0)
+        self.result(outcome=Outcome.TIMEOUT.value, rcode=RCODE_TIMEOUT, latency_ms=0.0)
+        snapshot = self.stats.snapshot()
+        latency = snapshot["latency_ms"]
+        self.assertEqual((latency["samples"], latency["p95"], latency["run_p95"]), (0, 0.0, 0.0))
+        self.assertEqual({row["p95"] for row in snapshot["by_category"]}, {0.0})
+        self.assertEqual([row["p95"] for row in snapshot["top_domains"]], [0.0])
+        self.result(outcome=Outcome.ERROR.value, rcode="SERVFAIL", latency_ms=40.0)
+        latency = self.stats.snapshot()["latency_ms"]
+        self.assertEqual((latency["samples"], latency["p95"], latency["max"]), (1, 40.0, 40.0))
+
+    def test_no_percentile_exceeds_the_slowest_answer(self) -> None:
+        """Regression: a percentile is the upper bound of its bucket, so a live run
+        against Quad9 reported a p99 of 2,000 ms beside a slowest answer of 1,555.3 ms."""
+        self.send(100)
+        for _ in range(98):
+            self.result(latency_ms=75.0)
+        for _ in range(2):
+            self.result(latency_ms=1555.3)
+        latency = self.stats.snapshot()["latency_ms"]
+        self.assertEqual((latency["p50"], latency["max"]), (75.0, 1555.3))
+        self.assertEqual((latency["p99"], latency["run_p99"]), (1555.3, 1555.3))
+
+    def test_no_category_or_domain_percentile_exceeds_the_slowest_answer(self) -> None:
+        """Regression: a category's p95 and a domain's are a bucket's upper bound too, so
+        a run answered in 120 ms showed its category at 150 ms and its domain at 250 ms."""
+        self.send(10)
+        for _ in range(10):
+            self.result(latency_ms=120.0)
+        snapshot = self.stats.snapshot()
+        category = next(c for c in snapshot["by_category"] if c["category"] == Category.ALLOW_POPULAR.value)
+        self.assertEqual((category["p95"], snapshot["top_domains"][0]["p95"]), (120.0, 120.0))
+
     def test_in_flight_tracks_outstanding_queries(self) -> None:
         self.send(3)
         self.assertEqual(self.stats.snapshot()["rates"]["in_flight"], 3)

@@ -237,6 +237,23 @@ class TestSummaryFields(unittest.TestCase):
         self.assertEqual(summary["servfail_pct"], 5.0)
         self.assertIn("dropped_pct", summary)
 
+    def test_latency_from_a_run_that_got_no_answers_was_not_measured(self) -> None:
+        """Regression: queries that failed without an answer counted as 0 ms answers,
+        so a target that answered nothing had a p95 of 0.5 ms and passed any limit."""
+        from dnsloadforge.compare import summarise_run
+        from dnsloadforge.spec import RCODE_ERROR, Category, Outcome
+
+        stats = StatsAggregator()
+        stats.on_send(2, 80)
+        for _ in range(2):
+            stats.on_result(
+                qname="a.example", client_ip="10.0.0.1", category=Category.ALLOW_POPULAR.value, qtype="A",
+                rcode=RCODE_ERROR, outcome=Outcome.ERROR.value, latency_ms=0.0, bytes_received=0,
+            )
+        [result] = evaluate([parse_assertion("p95<=50")], summarise_run(stats.snapshot(), RunConfig()))
+        self.assertFalse(result.passed)
+        self.assertEqual(result.message, "p95 was not measured in this run")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -404,15 +404,16 @@ python -m dnsloadforge --server 10.0.0.10 --qps 2000 --duration 300 --no-dashboa
 | `block_rate`, `false_block_rate` | % of block-listed queries blocked; % of allow-listed queries wrongly blocked |
 | `leaked`, `false_positives`, `timeouts` | counts |
 | `loss`, `servfail`, `dropped` | % of queries sent that timed out or failed; % of answers that were SERVFAIL; % of intended queries never sent |
-| `p50`, `p95`, `p99` | latency over the run, in ms |
+| `p50`, `p95`, `p99` | latency of the answers over the run, in ms, no more than the slowest answer |
 | `achieved_qps` | the rate actually sent |
 | `verdict` | `filtering`, `baseline`, `degraded`, `passthrough` or `unknown` (with `==` or `!=`) |
 
 An expression is checked as the arguments are read, so a typo fails before any traffic is
-sent; a value the run did not measure (a block rate for a target that blocks nothing) fails
-rather than passing by default. `--junit PATH` writes JUnit XML, one test suite per target,
-for any CI system; with no `--assert` it checks that the verdict is `filtering` or
-`baseline`. With `--json` the assertion table goes to stderr, so stdout stays valid JSON.
+sent; a value the run did not measure (a block rate for a target that blocks nothing, a
+latency for one that answered nothing) fails rather than passing by default.
+`--junit PATH` writes JUnit XML, one test suite per target, for any CI system; with no
+`--assert` it checks that the verdict is `filtering` or `baseline`. With `--json` the
+assertion table goes to stderr, so stdout stays valid JSON.
 
 **Metrics.** `GET /metrics` on the dashboard serves the run in progress in Prometheus'
 text format: queries, answers, timeouts and drops, outcomes, response codes, how blocks

@@ -63,6 +63,8 @@ def summarise_run(snapshot: dict, config: RunConfig, *, index: int = 0) -> dict:
             "p50": latency.get("run_p50", latency.get("p50", 0.0)),
             "p95": latency.get("run_p95", latency.get("p95", 0.0)),
             "p99": latency.get("run_p99", latency.get("p99", 0.0)),
+            # How many answers they come from: with none, the run measured no latency.
+            "samples": latency.get("samples"),
         },
         # Share of expected-block queries that were blocked.  None when the target
         # is not expected to block anything.

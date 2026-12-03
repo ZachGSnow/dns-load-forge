@@ -85,13 +85,23 @@ DOMAIN_LATENCY_BUCKETS_MS: tuple[float, ...] = (1.0, 5.0, 20.0, 50.0, 100.0, 250
 MAX_TRACKED_DOMAINS = 100_000
 
 
-def percentile_from_histogram(histogram: Sequence[int], buckets: Sequence[float], pct: float) -> float:
+def percentile_from_histogram(
+    histogram: Sequence[int], buckets: Sequence[float], pct: float, ceiling: float = math.inf
+) -> float:
     """Estimate a percentile from a bucketed histogram.
 
     Returns the upper bound of the bucket containing the requested percentile,
-    which is why the reported value is a slight over-estimate.  Returns 0.0 for an
-    empty histogram -- callers distinguish "no data" from "instant" themselves.
+    which is why the reported value is a slight over-estimate, but never more than
+    ``ceiling``: the largest value seen, where the caller knows it.  A bucket's
+    bound can pass it (a p99 of 2,000 ms beside a slowest answer of 1,555 ms); no
+    percentile can.  Returns 0.0 for an empty histogram -- callers distinguish
+    "no data" from "instant" themselves.
     """
+    return min(_bucket_percentile(histogram, buckets, pct), ceiling)
+
+
+def _bucket_percentile(histogram: Sequence[int], buckets: Sequence[float], pct: float) -> float:
+    """The upper bound of the bucket holding percentile ``pct`` (see above)."""
     total = sum(histogram)
     if total <= 0:
         return 0.0
@@ -140,7 +150,7 @@ class SeriesWindow:
     latency_max: float = 0.0
 
     def as_dict(self) -> dict:
-        p95 = percentile_from_histogram(self.latency_hist, LATENCY_BUCKETS_MS, 95.0)
+        p95 = percentile_from_histogram(self.latency_hist, LATENCY_BUCKETS_MS, 95.0, self.latency_max)
         return {
             "t": self.t,
             "sent": self.sent,
@@ -163,7 +173,8 @@ class _DomainStat:
     hist: list[int] | None = None
     tracked: bool = True
 
-    def observe(self, category: str, outcome: str, latency_ms: float, now: float, track: bool) -> None:
+    def observe(self, category: str, outcome: str, latency_ms: float | None, now: float, track: bool) -> None:
+        """Count one query; ``latency_ms`` is None when no answer came."""
         self.count += 1
         self.category = category
         self.outcome = outcome
@@ -176,12 +187,15 @@ class _DomainStat:
             return
         if self.hist is None:
             self.hist = [0] * len(DOMAIN_LATENCY_BUCKETS_MS)
-        self.hist[_bucket_index(latency_ms, DOMAIN_LATENCY_BUCKETS_MS)] += 1
+        if latency_ms is not None:
+            self.hist[_bucket_index(latency_ms, DOMAIN_LATENCY_BUCKETS_MS)] += 1
 
-    def p95(self, fallback: float) -> float:
+    def p95(self, fallback: float, ceiling: float = math.inf) -> float:
+        """The domain's p95, or ``fallback`` when its latency is not tracked; never
+        above ``ceiling``, the slowest answer of the run."""
         if self.hist is None:
             return round(fallback, 3)
-        return round(percentile_from_histogram(self.hist, DOMAIN_LATENCY_BUCKETS_MS, 95.0), 3)
+        return round(percentile_from_histogram(self.hist, DOMAIN_LATENCY_BUCKETS_MS, 95.0, ceiling), 3)
 
 
 @dataclass
@@ -196,7 +210,9 @@ class _CategoryStat:
     nxdomain: int = 0
     latency_hist: list[int] = field(default_factory=lambda: [0] * len(LATENCY_BUCKETS_MS))
 
-    def as_dict(self, category: str, expect: str | None = None) -> dict:
+    def as_dict(self, category: str, expect: str | None = None, ceiling: float = math.inf) -> dict:
+        """The category's row; its p95 is never above ``ceiling``, the slowest answer
+        of the run."""
         completed = self.blocked + self.allowed + self.fp + self.fn + self.timeout + self.error + self.nxdomain
         failures = self.fp + self.fn + self.timeout + self.error
         pass_rate = 1.0 if completed <= 0 else max(0.0, 1.0 - failures / completed)
@@ -215,7 +231,7 @@ class _CategoryStat:
             # the traffic vanished.  This is how borderline looks under a filter
             # that blocks it, and the operator should see that.
             "nxdomain": self.nxdomain,
-            "p95": round(percentile_from_histogram(self.latency_hist, LATENCY_BUCKETS_MS, 95.0), 3),
+            "p95": round(percentile_from_histogram(self.latency_hist, LATENCY_BUCKETS_MS, 95.0, ceiling), 3),
             "pass_rate": round(pass_rate, 4),
         }
 
@@ -285,6 +301,9 @@ class StatsAggregator:
         self._domains: dict[str, _DomainStat] = {}
         self._clients: dict[str, _ClientStat] = {}
         self._domains_tracked = 0
+        #: The slowest answer of the run, all of it rather than the series kept: the
+        #: ceiling for each category's and domain's p95, which add up the whole run.
+        self._slowest = 0.0
         self._fp: dict[tuple[str, str], _Finding] = {}
         self._fn: dict[tuple[str, str], _Finding] = {}
         #: How blocked answers were signalled (engine.BLOCK_SIGNALS), the Extended
@@ -359,6 +378,7 @@ class StatsAggregator:
             self._domains.clear()
             self._clients.clear()
             self._domains_tracked = 0
+            self._slowest = 0.0
             self._fp.clear()
             self._fn.clear()
             self._signals.clear()
@@ -467,7 +487,12 @@ class StatsAggregator:
             self._outcomes[outcome] += 1
             self._rcodes[rcode] += 1
 
-            if not is_timeout:
+            # Latency is an answer's.  A timeout has none, and nor has a failure that
+            # never got an answer (RCODE_ERROR: a send that failed, a connection that
+            # closed under the query).  Counted at 0 ms, they made a target that
+            # answered nothing show a p95 of 0.5 ms.  A SERVFAIL is an answer.
+            answered = not is_timeout and rcode != RCODE_ERROR
+            if answered:
                 bucket.latency_hist[_bucket_index(latency_ms, LATENCY_BUCKETS_MS)] += 1
                 bucket.latency_sum += latency_ms
                 bucket.latency_count += 1
@@ -475,12 +500,14 @@ class StatsAggregator:
                     bucket.latency_min = latency_ms
                 if latency_ms > bucket.latency_max:
                     bucket.latency_max = latency_ms
+                if latency_ms > self._slowest:
+                    self._slowest = latency_ms
 
             stat = self._categories.get(category)
             if stat is None:
                 stat = self._categories[category] = _CategoryStat()
             stat.sent += 1
-            if not is_timeout:
+            if answered:
                 stat.latency_hist[_bucket_index(latency_ms, LATENCY_BUCKETS_MS)] += 1
             if outcome == Outcome.BLOCKED.value:
                 stat.blocked += 1
@@ -499,7 +526,7 @@ class StatsAggregator:
             elif outcome == Outcome.NXDOMAIN.value:
                 stat.nxdomain += 1
 
-            self._observe_domain(qname, category, outcome, latency_ms, now)
+            self._observe_domain(qname, category, outcome, latency_ms if answered else None, now)
             self._observe_client(client_ip, outcome, now)
             if outcome == Outcome.FALSE_POSITIVE.value:
                 self._remember(self._fp, qname, client_ip, category, rcode, now, qtype, ede)
@@ -513,7 +540,7 @@ class StatsAggregator:
             if nsid and (nsid in self._nsids or len(self._nsids) < 64):
                 self._nsids[nsid] += 1
 
-    def _observe_domain(self, qname: str, category: str, outcome: str, latency_ms: float, now: float) -> None:
+    def _observe_domain(self, qname: str, category: str, outcome: str, latency_ms: float | None, now: float) -> None:
         stat = self._domains.get(qname)
         if stat is None:
             track = self._domains_tracked < self._max_domains
@@ -643,7 +670,7 @@ class StatsAggregator:
             if bucket.latency_max > latency_max:
                 latency_max = bucket.latency_max
 
-        p95_window = percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 95.0)
+        p95_window = percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 95.0, latency_max)
         recv_recent = sum(b.recv for b in recent)
         # Errors are a share of everything sent, not of what came back: a query
         # that timed out is exactly the failure this number exists to expose.
@@ -687,15 +714,15 @@ class StatsAggregator:
                 all_max = bucket.latency_max
 
         latency = {
-            "p50": round(percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 50.0), 3),
+            "p50": round(percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 50.0, latency_max), 3),
             "p95": round(p95_window, 3),
-            "p99": round(percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 99.0), 3),
+            "p99": round(percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 99.0, latency_max), 3),
             "min": round(all_min, 3) if all_count else 0.0,
             "max": round(all_max, 3) if all_count else 0.0,
             "avg": round(all_sum / all_count, 3) if all_count else 0.0,
-            "run_p50": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 50.0), 3),
-            "run_p95": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 95.0), 3),
-            "run_p99": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 99.0), 3),
+            "run_p50": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 50.0, all_max), 3),
+            "run_p95": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 95.0, all_max), 3),
+            "run_p99": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 99.0, all_max), 3),
             "samples": all_count,
         }
 
@@ -713,7 +740,7 @@ class StatsAggregator:
                     "count": stat.count,
                     "category": stat.category,
                     "outcome": stat.outcome,
-                    "p95": stat.p95(p95_window),
+                    "p95": stat.p95(p95_window, self._slowest),
                 }
             )
 
@@ -780,7 +807,8 @@ class StatsAggregator:
             "rcodes": rcodes,
             "series": [b.as_dict() for b in series[-self._series_seconds:]],
             "by_category": [
-                self._categories[c.value].as_dict(c.value, self._expect.get(c.value)) for c in Category
+                self._categories[c.value].as_dict(c.value, self._expect.get(c.value), ceiling=self._slowest)
+                for c in Category
             ],
             "top_domains": top_domains,
             "top_clients": top_clients,
@@ -970,10 +998,12 @@ class StatsAggregator:
 
     def _p95_locked(self) -> float:
         hist = [0] * len(LATENCY_BUCKETS_MS)
+        slowest = 0.0
         for bucket in list(self._series)[-LATENCY_WINDOW_S:]:
             for index, count in enumerate(bucket.latency_hist):
                 hist[index] += count
-        return percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 95.0)
+            slowest = max(slowest, bucket.latency_max)
+        return percentile_from_histogram(hist, LATENCY_BUCKETS_MS, 95.0, slowest)
 
 
 # ---------------------------------------------------------------------------

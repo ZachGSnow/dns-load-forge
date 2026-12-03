@@ -807,11 +807,16 @@ class DnsLoadEngine:
             try:
                 transport.sendto(packet)
             except OSError:
-                # The socket died mid-run (adapter reset). Attribute it rather than
-                # crashing, so the report still tells the operator what happened.
+                # The socket died mid-run (adapter reset), or a pool had no open
+                # connection.  Attribute it rather than crashing, so the report still
+                # tells the operator what happened.  The query counts as sent, with no
+                # bytes: the run offered it and it failed.  Counted as an error alone,
+                # it made the loss, failures over queries sent, run past 100%.
                 pending.done = True
                 protocol.pending.pop(qid, None)
                 self._inflight = max(0, self._inflight - 1)
+                self._sent += 1
+                self.stats.on_send(1, 0, now)
                 self._finalize(pending, RCODE_ERROR, Outcome.ERROR.value, 0.0, "", 0, now)
                 continue
             sent_bytes += len(packet)
