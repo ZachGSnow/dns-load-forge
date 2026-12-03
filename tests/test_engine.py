@@ -651,6 +651,87 @@ class TestEngineMechanics(EndToEndCase):
         with self.assertRaises(ValueError):
             DnsLoadEngine(RunConfig(server="127.0.0.1", port=9, personas=5), empty)
 
+    def test_a_run_stopped_mid_burst_leaves_no_socket_behind(self) -> None:
+        """Regression: Python's Windows loop never finishes closing a UDP transport
+        that has a send in flight, so a run stopped in the middle of a burst left
+        its socket "closing" until the garbage collector warned about an unclosed
+        transport.  Every socket must be gone when the run returns."""
+        import asyncio
+        import gc
+        import warnings
+
+        from dnsloadforge.packets import encode_query
+
+        appliance = MockAppliance(scenario="good", blocklist=self.blocked, latency_ms=0.05, jitter_ms=0.0, port=0)
+        appliance.start()
+        try:
+            engine = DnsLoadEngine(
+                config_for(appliance), self.catalogue, stats=StatsAggregator(), model=block_heavy(self.catalogue)
+            )
+
+            async def burst_then_close() -> list[bool]:
+                await engine._open_sockets()
+                sockets = list(engine._protocols)
+                query, _qid = encode_query("example.com", "A")
+                for protocol in sockets:
+                    for _ in range(500):
+                        protocol.transport.sendto(query)
+                await engine._close_all()
+                return [protocol.closed.is_set() for protocol in sockets]
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                closed = asyncio.run(burst_then_close())
+                gc.collect()
+        finally:
+            appliance.stop()
+        self.assertTrue(closed)
+        self.assertTrue(all(closed), "a UDP transport was still closing when the run returned")
+        self.assertEqual([str(w.message) for w in caught if "unclosed" in str(w.message)], [])
+
+    def test_a_connection_reset_while_closing_is_not_printed_over_the_run(self) -> None:
+        """Regression: a DoH run against Quad9 on Windows ended with "Exception in
+        callback _ProactorBasePipeTransport._call_connection_lost(None)" and a
+        ConnectionResetError, because the server reset a connection as it closed.
+        The run's loop drops exactly that, and still reports everything else."""
+        import asyncio
+        from unittest import mock
+
+        from dnsloadforge import engine as engine_module
+
+        handler = engine_module._ignore_connection_resets
+        loop = mock.Mock()
+        handle = object()
+        for exc in (ConnectionResetError(10054, "forcibly closed"), ConnectionAbortedError(10053, "aborted")):
+            handler(loop, {"message": "Exception in callback ...", "exception": exc, "handle": handle})
+        loop.default_exception_handler.assert_not_called()
+        for context in (
+            {"message": "Exception in callback ...", "exception": ValueError("a bug"), "handle": handle},
+            {"message": "Task exception was never retrieved", "exception": ConnectionResetError(), "future": object()},
+        ):
+            handler(loop, context)
+        self.assertEqual(loop.default_exception_handler.call_count, 2)
+
+        appliance = MockAppliance(scenario="good", blocklist=self.blocked, latency_ms=0.05, jitter_ms=0.0, port=0)
+        appliance.start()
+        try:
+            engine = DnsLoadEngine(
+                config_for(appliance, duration_s=0.5), self.catalogue, stats=StatsAggregator(),
+                model=block_heavy(self.catalogue),
+            )
+
+            async def run_and_look():
+                run = asyncio.ensure_future(engine.run())
+                await asyncio.sleep(0.2)
+                installed = asyncio.get_running_loop().get_exception_handler()
+                await run
+                return installed
+
+            installed = asyncio.run(run_and_look())
+        finally:
+            appliance.stop()
+        self.assertIs(installed, handler)
+
 
 if __name__ == "__main__":
     unittest.main()
