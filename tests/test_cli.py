@@ -140,6 +140,37 @@ class TestMainRouting(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["not-a-command"])
 
+    def _help(self, argv: list[str]) -> str:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer), self.assertRaises(SystemExit) as raised:
+            cli.main(argv)
+        self.assertEqual(raised.exception.code, 0)
+        return buffer.getvalue()
+
+    def test_help_lists_the_commands_and_the_examples(self) -> None:
+        """Regression: --help was sent to `run`, so the commands and the examples
+        were never shown, though the Windows readme sends people to --help."""
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                text = self._help([flag])
+                for name in cli.COMMANDS:
+                    self.assertRegex(text, rf"(?m)^\s+{name}\s", name)
+                self.assertIn("examples:", text)
+                self.assertIn("run --help` lists its", text)
+
+    def test_help_after_a_command_or_its_options_is_that_command_s(self) -> None:
+        cases = (
+            (["run", "--help"], "run"),
+            (["--server", "10.0.0.5", "--help"], "run"),
+            (["checks", "-h"], "checks"),
+        )
+        for argv, command in cases:
+            with self.subTest(argv=argv):
+                text = self._help(argv)
+                self.assertIn(f"usage: dnsloadforge {command} ", text)
+                self.assertIn("--server", text)
+                self.assertNotIn("examples:", text)
+
 
 class TestSourceIpParsing(unittest.TestCase):
     def test_comma_list(self) -> None:
@@ -231,11 +262,16 @@ class TestGuards(unittest.TestCase):
         """Regression: the executable's help and its fixes said `python -m
         dnsloadforge`, which its users, who need no Python, cannot run."""
         executable = str(pathlib.Path("DNS-Load-Forge") / "dnsloadforge.exe")
+        buffer = io.StringIO()
         with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "executable", executable):
             problems = self._preflight(["run", "--mock"], empty_catalogue())
-            help_text = cli.build_parser().format_help()
+            # What `.\dnsloadforge.exe --help` prints, not just what the parser holds.
+            with contextlib.redirect_stdout(buffer), self.assertRaises(SystemExit):
+                cli.main(["--help"])
+        help_text = buffer.getvalue()
         self.assertTrue(any("`.\\dnsloadforge.exe lists --refresh`" in p for p in problems), problems)
         self.assertIn("  .\\dnsloadforge.exe --mock ", help_text)
+        self.assertIn("`.\\dnsloadforge.exe run --help`", help_text)
         self.assertNotIn("python -m", help_text)
         # Run from Python, the examples are unchanged.
         self.assertIn("  python -m dnsloadforge lists --refresh              fetch the domain lists", cli._examples())

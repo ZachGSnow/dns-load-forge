@@ -601,7 +601,7 @@ full 10,000 qps soak.
 python -m unittest discover -s tests -t tests -v
 ```
 
-532 tests, no network access required. The ones that matter most are the seven
+534 tests, no network access required. The ones that matter most are the seven
 end-to-end verdict scenarios in `tests/test_engine.py`, which drive real UDP at a real
 mock appliance and assert that an honest filter is reported as `filtering` **while** a
 passthrough, overblocking and lossy filter each produce a different, correct verdict.
@@ -649,7 +649,8 @@ command functions.
 | `capacity` | find the highest rate the target sustains within the limits you set |
 
 Running with no command defaults to `run`, so `python -m dnsloadforge --server 1.2.3.4`
-does the obvious thing.
+does the obvious thing. `--help` lists the commands with examples, and `run --help`
+(or any command's `--help`) lists that command's options.
 
 ## Limitations, stated plainly
 

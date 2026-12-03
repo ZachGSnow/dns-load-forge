@@ -101,12 +101,18 @@ _EXAMPLES = (
 
 
 def _examples() -> str:
-    """The examples, written with the command this copy is run by: the Windows
-    executable has no ``python -m``."""
+    """The examples, written with the command this copy is run by (the Windows
+    executable has no ``python -m``), and where run's options are listed: this
+    help lists only the commands, and options given without one are run's."""
     command = invocation()
     lines = ["examples:"]
     for arguments, purpose in _EXAMPLES:
         lines.append(f"  {command} {arguments:<28} {purpose}" if purpose else f"  {command} {arguments}")
+    lines += [
+        "",
+        f"With no command, run is assumed: `{command} run --help` lists its",
+        "options. Every command has its own --help.",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -1818,15 +1824,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # Bare invocation means "run": `dnsloadforge --server 10.0.0.5` should do the
     # obvious thing rather than print help and make the operator look up a verb.
-    # --version belongs to the top-level parser; sending it to `run` made
-    # `dnsloadforge --version` an "unrecognized argument" error.
-    if argv and argv[0] == "--version":
+    # --version and --help belong to the top-level parser.  Sent to `run`,
+    # `dnsloadforge --version` was an "unrecognized argument" error, and --help
+    # showed run's options alone: never the commands or the examples, though the
+    # Windows readme sends people there.  --help after other options is run's.
+    if argv and argv[0] in ("--version", "--help", "-h"):
         pass
-    elif not argv or argv[0] not in COMMANDS and not argv[0].startswith("-"):
-        argv = ["run", *argv]
-    elif not argv:
-        argv = ["run"]
-    elif argv[0].startswith("-"):
+    elif not argv or argv[0] not in COMMANDS:
         argv = ["run", *argv]
 
     parser = build_parser()
