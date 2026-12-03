@@ -227,6 +227,19 @@ class TestGuards(unittest.TestCase):
         self.assertTrue(any("catalogue is empty" in p for p in problems), problems)
         self.assertTrue(any("lists --refresh" in p for p in problems), problems)
 
+    def test_the_windows_build_names_its_own_command(self) -> None:
+        """Regression: the executable's help and its fixes said `python -m
+        dnsloadforge`, which its users, who need no Python, cannot run."""
+        executable = str(pathlib.Path("DNS-Load-Forge") / "dnsloadforge.exe")
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "executable", executable):
+            problems = self._preflight(["run", "--mock"], empty_catalogue())
+            help_text = cli.build_parser().format_help()
+        self.assertTrue(any("`.\\dnsloadforge.exe lists --refresh`" in p for p in problems), problems)
+        self.assertIn("  .\\dnsloadforge.exe --mock ", help_text)
+        self.assertNotIn("python -m", help_text)
+        # Run from Python, the examples are unchanged.
+        self.assertIn("  python -m dnsloadforge lists --refresh              fetch the domain lists", cli._examples())
+
     def test_unassigned_pool_addresses_are_caught_before_a_packet_is_sent(self) -> None:
         problems = self._preflight(
             ["run", "--mode", "pool", "--source-ips", "10.255.255.250"]

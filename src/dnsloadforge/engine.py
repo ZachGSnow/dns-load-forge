@@ -48,6 +48,7 @@ from .spec import (
     Outcome,
     RunConfig,
     SinkholeSet,
+    invocation,
     is_internal_name,
     is_reverse_name,
 )
@@ -537,7 +538,7 @@ class DnsLoadEngine:
             raise ValueError(
                 "no personas are assigned to this shard; the catalogue has no domains in "
                 "any traffic category (fetch the lists with "
-                "`python -m dnsloadforge.domainlist --refresh`)"
+                f"`{invocation()} lists --refresh`)"
             )
 
         await self._open_sockets()

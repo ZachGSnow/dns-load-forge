@@ -12,6 +12,8 @@ fresh Windows box with nothing but Python installed.
 
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -30,6 +32,7 @@ __all__ = [
     "TRANSPORT_LABELS",
     "DEFAULT_PORTS",
     "endpoint_label",
+    "invocation",
     "QueryRecord",
     "RunConfig",
     "LATENCY_BUCKETS_MS",
@@ -225,6 +228,15 @@ def endpoint_label(transport: str, server: str, port: int, tls_name: str = "", p
     if named and tls_name != server:
         label += f" ({server})"
     return label
+
+
+def invocation() -> str:
+    """The command an operator types to run this tool, for messages that name one:
+    ``.\\dnsloadforge.exe`` in the Windows build, which PowerShell and cmd both
+    accept from its folder, and ``python -m dnsloadforge`` everywhere else."""
+    if getattr(sys, "frozen", False):
+        return ".\\" + os.path.basename(sys.executable)
+    return "python -m dnsloadforge"
 
 
 #: Addresses that count as "sinkholed" rather than a real answer.  0.0.0.0 and

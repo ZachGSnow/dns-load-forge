@@ -18,6 +18,7 @@ import random
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
@@ -420,6 +421,16 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(verdict["status"], "unknown")
         self.assertIn("not tested", verdict["note"])
         self.assertIn("lists --refresh", verdict["note"])
+
+    def test_the_windows_build_names_its_own_command_in_the_fix(self) -> None:
+        """Regression: the Windows executable told its users to run `python -m
+        dnsloadforge lists --refresh`, a command they do not have."""
+        plan = [(Category.ALLOW_POPULAR.value, "NOERROR", Outcome.ALLOWED.value)] * 250
+        executable = str(pathlib.Path("DNS-Load-Forge") / "dnsloadforge.exe")
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "executable", executable):
+            verdict = self._run(plan)
+        self.assertIn("`.\\dnsloadforge.exe lists --refresh`", verdict["note"])
+        self.assertNotIn("python -m", verdict["note"])
 
 
 class TestRates(AggregatorCase):

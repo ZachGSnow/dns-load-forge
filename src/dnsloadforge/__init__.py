@@ -6,7 +6,7 @@ test is usually not the machine with a package manager pointed at the internet.
 
 Typical use::
 
-    python -m dnsloadforge.domainlist --refresh     # once, while online
+    python -m dnsloadforge lists --refresh          # once, while online
     python -m dnsloadforge --server 10.0.0.10       # vet the appliance
 
 See ``README.md`` for the operator's guide and ``ARCHITECTURE.md`` for how the
