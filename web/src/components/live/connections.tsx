@@ -1,6 +1,7 @@
 import { TriangleAlertIcon } from "lucide-react"
 
 import { TransportBadge } from "@/components/transport-badge"
+import { Badge } from "@/components/ui/badge"
 import {
   Card,
   CardAction,
@@ -69,7 +70,16 @@ export function ConnectionsCard({ snapshot }: { snapshot: Snapshot | null }) {
         <CardDescription>
           Opened before the first query, so no handshake is counted as latency.
         </CardDescription>
-        <CardAction>
+        <CardAction className="flex items-center gap-2">
+          {pool.protocol ? (
+            <Badge
+              variant="outline"
+              title="The HTTP version the DoH connections speak: HTTP/2 when the server offers it in the TLS handshake."
+              className="font-mono font-normal"
+            >
+              {pool.protocol}
+            </Badge>
+          ) : null}
           <TransportBadge transport={snapshot?.run?.transport} />
         </CardAction>
       </CardHeader>

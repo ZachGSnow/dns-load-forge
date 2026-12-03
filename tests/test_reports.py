@@ -162,6 +162,12 @@ class TestReport(unittest.TestCase):
         self.assertIn("Sustains 2,800 qps.", page)
         self.assertIn("Answer NXDOMAIN for it.", page)
 
+    def test_a_doh_run_says_which_http_version_it_spoke(self) -> None:
+        self.assertIn("<dt>Transport</dt><dd>UDP</dd>", self.render())
+        snapshot = dict(self.snapshot, connections={"opened": 2, "lost": 0, "protocol": "HTTP/2"})
+        config = RunConfig(server="9.9.9.9", port=443, transport="https", tls_name="dns.quad9.net")
+        self.assertIn("<dt>Transport</dt><dd>DoH over HTTP/2</dd>", render_report(snapshot, config))
+
     def test_an_empty_session_still_renders(self) -> None:
         page = render_report(StatsAggregator().snapshot(), RunConfig())
         self.assertIn("No run", page)

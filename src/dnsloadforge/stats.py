@@ -584,12 +584,15 @@ class StatsAggregator:
         busy_drops: int = 0,
         retried: int = 0,
         error: str = "",
+        protocol: str = "",
     ) -> None:
         """A connection event on a TCP, DoT or DoH run.  ``lost`` counts the closes
         that cost queries or came with an error (also in ``closed``); ``failed``
         the connections that could not be opened; ``retried`` the queries re-sent
-        after a connection closed under them; ``busy_drops`` the queries dropped
-        because every connection was busy, a sender-side limit like any other drop."""
+        after a connection closed under them, or that the server never read;
+        ``busy_drops`` the queries dropped because every connection was busy, a
+        sender-side limit like any other drop.  ``protocol`` is what a DoH run's
+        connections speak, ``HTTP/2`` or ``HTTP/1.1``."""
         with self._lock:
             if self._connections is None:
                 self._connections = {
@@ -606,6 +609,8 @@ class StatsAggregator:
             stats["busy_drops"] += busy_drops
             if error:
                 stats["last_error"] = error
+            if protocol:
+                stats["protocol"] = protocol
 
     # -- reading ------------------------------------------------------------
 

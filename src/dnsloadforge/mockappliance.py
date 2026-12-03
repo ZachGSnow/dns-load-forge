@@ -54,7 +54,9 @@ Like a real server it answers on TCP as well as UDP, on the same port, with
 pipelined queries answered as each is ready.  With ``doh_port`` set it also
 answers DNS over HTTPS -- over plain HTTP, since the standard library cannot make
 a certificate -- so DoH framing and connection handling can be rehearsed and
-tested on loopback.  DoT is rehearsed as TCP for the same reason.  Over DoH a
+tested on loopback.  That port speaks HTTP/1.1, and HTTP/2 to a client that opens
+with HTTP/2's preface (h2c with prior knowledge), answering each stream when its
+answer is ready.  DoT is rehearsed as TCP for the same reason.  Over DoH a
 dropped query is answered ``503``, which is how an overloaded HTTP server says it.
 
 Decision order
@@ -76,6 +78,7 @@ import base64
 import json
 import random
 import re
+import select
 import socket
 import struct
 import sys
@@ -87,6 +90,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
+from . import http2
 from .packets import (
     EDNS_NSID,
     RR,
@@ -912,14 +916,155 @@ class MockAppliance:
 
 class _DohHandler(BaseHTTPRequestHandler):
     """DNS over HTTPS (RFC 8484) for the mock, over plain HTTP: a POST with the
-    message as its body, or a GET with it base64url-encoded in ``?dns=``."""
+    message as its body, or a GET with it base64url-encoded in ``?dns=``.  A
+    connection that opens with HTTP/2's preface is served HTTP/2 (h2c)."""
 
     protocol_version = "HTTP/1.1"
     server_version = "DNSLoadForgeMock"
     #: An idle keep-alive connection is closed after this; the client reopens it.
     timeout = 30
+    #: SETTINGS_MAX_CONCURRENT_STREAMS on an HTTP/2 connection.
+    http2_streams = 100
 
     server: "_DohServer"
+
+    def handle(self) -> None:
+        if self._opens_with_preface():
+            self._serve_http2()
+        else:
+            super().handle()
+
+    def _opens_with_preface(self) -> bool:
+        """Peek, reading nothing: does the client open with HTTP/2's preface?"""
+        sock = self.connection
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                data = sock.recv(len(http2.PREFACE), socket.MSG_PEEK)
+            except OSError:
+                return False
+            if not data or not http2.PREFACE.startswith(data):
+                return False
+            if len(data) == len(http2.PREFACE) or time.monotonic() > deadline:
+                return len(data) == len(http2.PREFACE)
+            time.sleep(0.005)
+
+    def _serve_http2(self) -> None:
+        """h2c with prior knowledge (RFC 9113 section 3.3).  Requests are read
+        here; each answer is sent when it is ready, from the reply pool when
+        there is latency to simulate, so a slow answer holds up no other."""
+        appliance = self.server.appliance
+        sock = self.connection
+        sock.settimeout(None)  # writes block; reads wait in select() so stop() is noticed
+        connection = http2.ServerConnection(max_streams=self.http2_streams)
+        lock = threading.Lock()  # the connection and the socket's writes
+        with appliance._lock:
+            appliance._tcp_clients.add(sock)
+        try:
+            with lock:
+                connection.initiate()
+                sock.sendall(connection.data_to_send())
+            quiet_since = time.monotonic()
+            while not appliance._stop.is_set():
+                readable, _, _ = select.select([sock], [], [], 0.25)
+                if not readable:
+                    if not connection.streams and time.monotonic() - quiet_since > self.timeout:
+                        break
+                    continue
+                data = sock.recv(65536)
+                if not data:
+                    break
+                quiet_since = time.monotonic()
+                with lock:
+                    try:
+                        events = connection.receive(data)
+                    except http2.H2Error:
+                        appliance._bump(malformed=1)
+                        sock.sendall(connection.data_to_send())  # the GOAWAY
+                        break
+                    sock.sendall(connection.data_to_send())
+                for event in events:
+                    if isinstance(event, http2.Request):
+                        self._http2_request(connection, lock, event)
+        except (OSError, ValueError):
+            pass  # the client went away, or stop() cut the socket
+        finally:
+            with appliance._lock:
+                appliance._tcp_clients.discard(sock)
+
+    def _http2_request(self, connection: http2.ServerConnection, lock: threading.Lock, request) -> None:
+        appliance = self.server.appliance
+        sock = self.connection
+
+        def respond(status: int, body: bytes, kind: str) -> None:
+            with lock:
+                headers = [("content-type", kind), ("content-length", str(len(body)))]
+                if connection.respond(request.stream_id, status, headers, body):
+                    try:
+                        sock.sendall(connection.data_to_send())
+                    except OSError:
+                        pass
+
+        def finish(packet: bytes | None) -> None:
+            if packet is None:
+                respond(503, b"dropped by the mock appliance", "text/plain")
+            else:
+                respond(200, packet, "application/dns-message")
+                appliance._bump(answered=1)
+
+        fields = request.headers
+        method = fields.get(":method", "")
+        parts = urlsplit(fields.get(":path", ""))
+        if parts.path != "/dns-query":
+            respond(404, b"no DoH endpoint here", "text/plain")
+            return
+        if method == "POST":
+            body = request.body
+            if not 0 < len(body) <= 65535:
+                respond(400, b"a DNS message is 1 to 65535 bytes", "text/plain")
+                return
+            if fields.get("content-type", "").split(";")[0].strip().lower() != "application/dns-message":
+                respond(415, b"expected application/dns-message", "text/plain")
+                return
+        elif method == "GET":
+            value = parse_qs(parts.query).get("dns", [""])[0]
+            try:
+                body = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+            except ValueError:
+                body = b""
+            if not body:
+                respond(400, b"expected ?dns= with a base64url DNS message", "text/plain")
+                return
+        else:
+            respond(405, b"POST or GET", "text/plain")
+            return
+        try:
+            answer = appliance._answer(body)
+        except Exception:  # noqa: BLE001 - a mock must never crash the caller
+            appliance._bump(malformed=1)
+            answer = None
+        if answer is None:
+            respond(400, b"not a DNS query", "text/plain")
+            return
+        packet, delay_s = answer
+        executor = appliance._executor
+        if delay_s <= 0.0 or executor is None:
+            finish(packet)
+            return
+        with appliance._lock:
+            full = appliance._backlog >= appliance.config.max_backlog
+            if full:
+                appliance._stats["dropped"] += 1
+            else:
+                appliance._backlog += 1
+        if full:
+            finish(None)
+            return
+        try:
+            executor.submit(appliance._deliver, finish, packet, delay_s)
+        except RuntimeError:  # stop() shut the pool down
+            with appliance._lock:
+                appliance._backlog -= 1
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib signature
         if urlsplit(self.path).path != "/dns-query":

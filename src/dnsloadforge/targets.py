@@ -209,8 +209,9 @@ class Target:
 
     def apply(self, config: RunConfig) -> RunConfig:
         """A copy of ``config`` aimed at this target and scored by its rules.  How
-        hard to check certificates and how many connections to open stay the
-        run's; a target's own CA file wins over the run's."""
+        hard to check certificates, how many connections to open and which HTTP
+        version DoH speaks stay the run's; a target's own CA file wins over the
+        run's."""
         return replace(
             config,
             server=self.server,
@@ -298,8 +299,8 @@ class Target:
 #:
 #: The encrypted presets connect to the resolver's address and check the
 #: certificate's name, so finding the server never depends on the DNS being
-#: tested; each one answered over HTTP/1.1 or TLS on 2026-11-26.  Quad9's DoH needs
-#: HTTP/2, which is why Quad9 is offered over DoT only.
+#: tested.  Each one answered on 2026-11-26, and the DoH presets over HTTP/2 as
+#: well on 2026-12-02 (Quad9's DoH speaks nothing else).
 BUILTIN_TARGETS: tuple[Target, ...] = (
     Target(
         name="OpenDNS FamilyShield",
@@ -374,7 +375,18 @@ BUILTIN_TARGETS: tuple[Target, ...] = (
         tls_name="dns.quad9.net",
         kind="public",
         blocks=["block_malware", "block_phishing"],
-        notes="Quad9 over DNS over TLS. Its DNS over HTTPS needs HTTP/2, which this tool does not speak.",
+        notes="Quad9 over DNS over TLS, as Android's Private DNS uses it.",
+        builtin=True,
+    ),
+    Target(
+        name="Quad9 over DoH",
+        server="9.9.9.9",
+        transport="https",
+        tls_name="dns.quad9.net",
+        kind="public",
+        blocks=["block_malware", "block_phishing"],
+        notes="Quad9 over DNS over HTTPS, as a browser uses it (https://dns.quad9.net/dns-query). "
+        "It speaks HTTP/2 only.",
         builtin=True,
     ),
     Target(

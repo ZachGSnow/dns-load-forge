@@ -30,6 +30,7 @@ __all__ = [
     "Transport",
     "TRANSPORTS",
     "TRANSPORT_LABELS",
+    "HTTP_VERSIONS",
     "DEFAULT_PORTS",
     "endpoint_label",
     "invocation",
@@ -190,13 +191,18 @@ class Transport(str, Enum):
     TCP = "tcp"
     #: DNS over TLS (RFC 7858).
     TLS = "tls"
-    #: DNS over HTTPS (RFC 8484), over HTTP/1.1.
+    #: DNS over HTTPS (RFC 8484), over HTTP/2 or HTTP/1.1 (see :data:`HTTP_VERSIONS`).
     HTTPS = "https"
     #: DNS over HTTPS without the TLS: rehearsal against the mock on loopback only.
     HTTP = "http"
 
 
 TRANSPORTS: tuple[str, ...] = tuple(t.value for t in Transport)
+
+#: HTTP versions for DoH.  ``auto`` lets the TLS handshake decide (ALPN offers
+#: HTTP/2 first, as browsers do) and keeps plain-HTTP rehearsals on HTTP/1.1;
+#: ``2`` over plain HTTP is h2c with prior knowledge.
+HTTP_VERSIONS: tuple[str, ...] = ("auto", "1.1", "2")
 
 #: The port each transport uses unless told otherwise.
 DEFAULT_PORTS: dict[str, int] = {"udp": 53, "tcp": 53, "tls": 853, "https": 443, "http": 80}
@@ -390,6 +396,8 @@ class RunConfig:
     ca_file: str = ""
     #: Connections per sending thread for TCP, DoT and DoH; 0 picks a default.
     connections: int = 0
+    #: HTTP version for DoH: one of :data:`HTTP_VERSIONS`.
+    http_version: str = "auto"
 
     @property
     def target(self) -> str:
@@ -543,6 +551,7 @@ class SinkholeSet:
 #     {"id": "res715.ord", "count": 1200}
 #   ],
 #   "connections": {                 # TCP, DoT and DoH runs only
+#     "protocol": "HTTP/2",          # DoH only: "HTTP/2" or "HTTP/1.1"
 #     "open": 24, "opened": 26, "closed": 2, "lost": 1, "failed": 0,
 #     "retried": 3,                  # queries re-sent after a close under them
 #     "busy_drops": 0,               # queries dropped: every connection was busy
