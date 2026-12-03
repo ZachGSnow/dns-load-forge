@@ -74,6 +74,8 @@ export function KpiCards({ snapshot }: { snapshot: Snapshot | null }) {
   const ofTarget = targetQps > 0 ? (100 * runAverage) / targetQps : 0
   const loss = num(rates.error_pct)
   const p95 = num(latency.p95)
+  // With no answer in the window there is no latency, and 0 ms would read as fast.
+  const timed = latency.window_samples !== 0
   const fp = num(outcomes.false_positive)
   const dropped = num(rates.dropped_pct)
 
@@ -109,9 +111,11 @@ export function KpiCards({ snapshot }: { snapshot: Snapshot | null }) {
     },
     {
       label: "p95 latency",
-      value: `${fmtMs(p95)} ms`,
+      value: timed ? `${fmtMs(p95)} ms` : "-",
       tone: p95 > 250 ? "text-bad" : p95 > 100 ? "text-warn" : undefined,
-      footer: `p50 ${fmtMs(latency.p50)} ms, p99 ${fmtMs(latency.p99)} ms (60s window)`,
+      footer: timed
+        ? `p50 ${fmtMs(latency.p50)} ms, p99 ${fmtMs(latency.p99)} ms (60s window)`
+        : "no answers in the 60s window",
     },
     {
       label: "Block rate",

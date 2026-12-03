@@ -172,9 +172,9 @@ python -m dnsloadforge --target "Quad9" --target "Cloudflare Security" --qps 100
 
 ```
 COMPARISON (same seed and traffic for every target)
-  target    verdict    blocked  leaked  false block  p50   p95   timeouts  sent
-  Filter A  FILTERING  97.1%    9       0.0%         19ms  41ms  0.2%      12,012
-  Filter B  DEGRADED   81.4%    52      1.9%         11ms  28ms  0.1%      12,010
+  target    verdict    blocked  leaked  false block  p50   p95   loss  sent
+  Filter A  FILTERING  97.1%    9       0.0%         19ms  41ms  0.2%  12,012
+  Filter B  DEGRADED   81.4%    52      1.9%         11ms  28ms  0.1%  12,010
 ```
 
 *(the layout is real; these numbers and names are placeholders. Your results depend on your
@@ -664,9 +664,10 @@ does the obvious thing.
   bottleneck, and the verdict note says so rather than letting you blame the
   appliance.
 * **Percentiles come from histograms.** Latency is bucketed (fine-grained below
-  100 ms), and a percentile is reported as the *upper bound* of its bucket, so values
-  are a slight over-estimate rather than a flattering one. Per-domain latency uses a
-  coarser 8-bucket histogram to keep memory bounded.
+  100 ms), and a percentile is reported as the *upper bound* of its bucket, capped at
+  the slowest answer, so values are a slight over-estimate rather than a flattering
+  one. Per-domain latency uses a coarser 8-bucket histogram to keep memory bounded.
+  Only answers have a latency: where nothing was answered, it shows as `-`, not 0 ms.
 * **Domain lists are a snapshot.** Threat feeds churn daily; the cache is deliberately
   trusted for 7 days so two runs stay comparable. Refresh before a formal validation.
 * **Presets are not a certification.** The built-in targets encode each service's

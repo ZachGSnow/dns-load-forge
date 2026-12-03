@@ -97,12 +97,19 @@ def _pct(value: float | None) -> str:
     return "-" if value is None else f"{100.0 * value:.1f}%"
 
 
+def _latency(latency: dict, key: str) -> str:
+    """A latency figure, or "-" for a run that answered nothing: 0 ms there would read
+    as a fast target."""
+    return "-" if latency.get("samples") == 0 else f"{latency[key]:.0f}ms"
+
+
 def format_comparison(summaries: Iterable[dict]) -> str:
     """A plain-text side-by-side table for the console."""
     rows = list(summaries)
     if not rows:
         return "  (no completed runs to compare)"
-    headers = ("target", "verdict", "blocked", "leaked", "false block", "p50", "p95", "timeouts", "sent")
+    # "loss" is every query not answered, timeouts and errors alike, over queries sent.
+    headers = ("target", "verdict", "blocked", "leaked", "false block", "p50", "p95", "loss", "sent")
     body = [
         (
             r["target"],
@@ -110,8 +117,8 @@ def format_comparison(summaries: Iterable[dict]) -> str:
             _pct(r["block_rate"]),
             f"{r['leaked']:,}",
             _pct(r["false_block_rate"]),
-            f"{r['latency_ms']['p50']:.0f}ms",
-            f"{r['latency_ms']['p95']:.0f}ms",
+            _latency(r["latency_ms"], "p50"),
+            _latency(r["latency_ms"], "p95"),
             f"{r['error_pct']:.1f}%",
             f"{r['sent']:,}",
         )

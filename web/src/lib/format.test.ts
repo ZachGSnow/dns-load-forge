@@ -5,6 +5,7 @@ import {
   fmtDuration,
   fmtFraction,
   fmtInt,
+  fmtLatency,
   fmtMs,
   fmtRate,
   num,
@@ -33,6 +34,12 @@ describe("format", () => {
     expect(fmtMs(4.44)).toBe("4.4")
     expect(fmtMs(42.4)).toBe("42")
     expect(fmtMs(1500)).toBe("1,500")
+  })
+
+  it("shows no latency where nothing was answered, not 0 ms", () => {
+    expect(fmtLatency(0, 0)).toBe("-")
+    expect(fmtLatency(42.4, 120)).toBe("42")
+    expect(fmtLatency(4.44, undefined)).toBe("4.4")
   })
 
   it("reports a missing ratio as a dash, not 0%", () => {

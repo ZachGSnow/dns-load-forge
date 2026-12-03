@@ -31,7 +31,7 @@ import {
   OUTCOME_TONE,
   type Outcome,
 } from "@/lib/constants"
-import { fmtFraction, fmtInt, fmtMs, num, relTime } from "@/lib/format"
+import { fmtFraction, fmtInt, fmtLatency, num, relTime } from "@/lib/format"
 import type { ClientRow, DomainRow, FindingRow, Snapshot } from "@/lib/schema"
 import { categoryRows } from "@/lib/snapshot"
 
@@ -128,7 +128,7 @@ export function CategoryTable({ snapshot }: { snapshot: Snapshot | null }) {
                   <Count value={row.timeout} tone="text-warn" />
                 </TableCell>
                 <TableCell className="text-right font-mono num">
-                  {fmtMs(row.p95)}
+                  {fmtLatency(row.p95, row.samples)}
                 </TableCell>
                 <TableCell className="pr-4">
                   <PassRate value={row.sent > 0 ? row.passRate : null} />
@@ -416,7 +416,7 @@ export function TopDomains({
                       {fmtInt(row.count)}
                     </TableCell>
                     <TableCell className="pr-4 text-right font-mono num">
-                      {fmtMs(row.p95)}
+                      {fmtLatency(row.p95, row.samples)}
                     </TableCell>
                   </TableRow>
                 )

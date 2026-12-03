@@ -232,6 +232,7 @@ class _CategoryStat:
             # that blocks it, and the operator should see that.
             "nxdomain": self.nxdomain,
             "p95": round(percentile_from_histogram(self.latency_hist, LATENCY_BUCKETS_MS, 95.0, ceiling), 3),
+            "samples": sum(self.latency_hist),  # the answers behind p95: with none, it was not measured
             "pass_rate": round(pass_rate, 4),
         }
 
@@ -724,6 +725,9 @@ class StatsAggregator:
             "run_p95": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 95.0, all_max), 3),
             "run_p99": round(percentile_from_histogram(all_hist, LATENCY_BUCKETS_MS, 99.0, all_max), 3),
             "samples": all_count,
+            # The answers p50, p95 and p99 come from: with none, the window has no
+            # latency, and its 0 ms would read as a fast target.
+            "window_samples": latency_count,
         }
 
         outcomes = {o.value: self._outcomes.get(o.value, 0) for o in Outcome}
@@ -741,6 +745,8 @@ class StatsAggregator:
                     "category": stat.category,
                     "outcome": stat.outcome,
                     "p95": stat.p95(p95_window, self._slowest),
+                    # The answers behind p95; None for a domain past the tracking cap.
+                    "samples": sum(stat.hist) if stat.hist is not None else None,
                 }
             )
 

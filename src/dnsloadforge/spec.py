@@ -503,9 +503,11 @@ class SinkholeSet:
 #     "qps_sent": 100.0, "qps_recv": 99.0, "error_pct": 1.0,
 #     "qps_sent_avg": 99.5, "in_flight": 3
 #   },
-#   "latency_ms": {                  # rolling 60s window
-#     "p50": 1.0, "p95": 5.0, "p99": 20.0,
-#     "min": 0.4, "max": 120.0, "avg": 3.2
+#   "latency_ms": {                  # answers only.  p50, p95, p99: the last 60s,
+#                                    # from window_samples answers; the rest: the
+#                                    # run, from samples answers
+#     "p50": 1.0, "p95": 5.0, "p99": 20.0, "window_samples": 5800,
+#     "min": 0.4, "max": 120.0, "avg": 3.2, "run_p95": 6.0, "samples": 36000
 #   },
 #   "outcomes": {                    # keys are Outcome values, all present
 #     "allowed": 30, "blocked": 8, "false_positive": 0, "false_negative": 0,
@@ -522,11 +524,11 @@ class SinkholeSet:
 #   "by_category": [                 # one row per category, always all 9
 #     {"category": "block_ads", "label": "Block - ads", "expect": "block",
 #      "sent": 10, "blocked": 10, "allowed": 0, "fp": 0, "fn": 0,
-#      "timeout": 0, "p95": 5.0, "pass_rate": 1.0}
+#      "timeout": 0, "p95": 5.0, "samples": 10, "pass_rate": 1.0}
 #   ],
-#   "top_domains": [
+#   "top_domains": [                 # samples: null past the domain tracking cap
 #     {"qname": "example.com", "count": 40, "category": "allow_popular",
-#      "outcome": "allowed", "p95": 5.0}
+#      "outcome": "allowed", "p95": 5.0, "samples": 40}
 #   ],
 #   "top_clients": [
 #     {"client_ip": "10.1.106.7", "count": 40, "fp": 0, "fn": 0, "timeout": 0}

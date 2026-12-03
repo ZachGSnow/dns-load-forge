@@ -66,7 +66,10 @@ export interface Latency {
   run_p50?: number
   run_p95?: number
   run_p99?: number
+  /** Answers behind min, max, avg and the run_ percentiles. */
   samples?: number
+  /** Answers in the last 60 s, behind p50, p95 and p99. */
+  window_samples?: number
 }
 
 export interface SeriesPoint {
@@ -91,6 +94,8 @@ export interface CategoryRow {
   timeout?: number
   nxdomain?: number
   p95?: number
+  /** Answers behind p95. */
+  samples?: number
   pass_rate?: number | null
 }
 
@@ -100,6 +105,8 @@ export interface DomainRow {
   category?: string
   outcome?: string
   p95?: number
+  /** Answers behind p95; null past the domain tracking cap. */
+  samples?: number | null
 }
 
 export interface ClientRow {

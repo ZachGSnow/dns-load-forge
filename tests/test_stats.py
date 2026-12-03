@@ -130,12 +130,14 @@ class TestIngestSemantics(AggregatorCase):
         self.result(outcome=Outcome.TIMEOUT.value, rcode=RCODE_TIMEOUT, latency_ms=0.0)
         snapshot = self.stats.snapshot()
         latency = snapshot["latency_ms"]
-        self.assertEqual((latency["samples"], latency["p95"], latency["run_p95"]), (0, 0.0, 0.0))
-        self.assertEqual({row["p95"] for row in snapshot["by_category"]}, {0.0})
-        self.assertEqual([row["p95"] for row in snapshot["top_domains"]], [0.0])
+        self.assertEqual((latency["samples"], latency["window_samples"], latency["p95"], latency["run_p95"]),
+                         (0, 0, 0.0, 0.0))
+        self.assertEqual({(row["p95"], row["samples"]) for row in snapshot["by_category"]}, {(0.0, 0)})
+        self.assertEqual([(row["p95"], row["samples"]) for row in snapshot["top_domains"]], [(0.0, 0)])
         self.result(outcome=Outcome.ERROR.value, rcode="SERVFAIL", latency_ms=40.0)
         latency = self.stats.snapshot()["latency_ms"]
-        self.assertEqual((latency["samples"], latency["p95"], latency["max"]), (1, 40.0, 40.0))
+        self.assertEqual((latency["samples"], latency["window_samples"], latency["p95"], latency["max"]),
+                         (1, 1, 40.0, 40.0))
 
     def test_no_percentile_exceeds_the_slowest_answer(self) -> None:
         """Regression: a percentile is the upper bound of its bucket, so a live run
