@@ -277,6 +277,20 @@ class RunResult:
         return self.sent / duration if duration > 0 else 0.0
 
 
+def _ignore_connection_resets(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+    """A run's loop exception handler.  When a server resets a connection as it
+    closes, the pool has already counted the loss, but on Windows the loop's own
+    clean-up then raises ConnectionResetError from the ``shutdown()`` it calls,
+    and the default handler printed it ("Exception in callback
+    _ProactorBasePipeTransport._call_connection_lost") over the end of a run that
+    had gone well.  Only a reset or an abort raised by such a callback is dropped:
+    the same error from a task nobody awaited is still reported, as is anything
+    else."""
+    if "handle" in context and isinstance(context.get("exception"), (ConnectionResetError, ConnectionAbortedError)):
+        return
+    loop.default_exception_handler(context)
+
+
 class _QueryProtocol(QueryIds, asyncio.DatagramProtocol):
     """One connected UDP socket, and the queries outstanding on it.
 
@@ -297,6 +311,7 @@ class _QueryProtocol(QueryIds, asyncio.DatagramProtocol):
         self.transport: asyncio.DatagramTransport | None = None
         self.pending: dict[int, _Pending] = {}
         self.next_qid = 1
+        self.closed = asyncio.Event()
 
     def connection_made(self, transport) -> None:  # type: ignore[override]
         self.transport = transport
@@ -308,7 +323,7 @@ class _QueryProtocol(QueryIds, asyncio.DatagramProtocol):
         self.engine._handle_socket_error(self, exc)
 
     def connection_lost(self, exc: Exception | None) -> None:  # type: ignore[override]
-        pass
+        self.closed.set()
 
 
 class DnsLoadEngine:
@@ -515,6 +530,32 @@ class DnsLoadEngine:
                 protocol.transport = None
         self._protocols.clear()
 
+    async def _close_all(self) -> None:
+        """Close every socket and connection, and wait until they have gone.
+
+        UDP sockets are aborted rather than closed.  Python's Windows loop never
+        finishes closing a datagram transport that has a send in flight: it stays
+        "closing" until the garbage collector finds the socket and warns about an
+        unclosed transport, which a run stopped in the middle of a burst did.  A
+        query still queued to send loses nothing by it: once the transport is
+        closing no answer can arrive, so it ends as a timeout either way."""
+        pools = [p for p in self._protocols if not isinstance(p, _QueryProtocol)]
+        sockets = [p for p in self._protocols if isinstance(p, _QueryProtocol) and p.transport is not None]
+        for protocol in sockets:
+            protocol.transport.abort()
+            protocol.transport = None
+        self._close_sockets()
+        for pool in pools:
+            await pool.wait_closed()
+        waits = [asyncio.ensure_future(protocol.closed.wait()) for protocol in sockets]
+        if waits:
+            _done, pending = await asyncio.wait(waits, timeout=1.0)
+            for wait in pending:
+                wait.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        # A pool's own transports finish closing on the loop's next turn.
+        await asyncio.sleep(0)
+
     def _protocol_for(self, persona: Persona) -> _QueryProtocol:
         if len(self._protocols) == 1:
             return self._protocols[0]
@@ -530,6 +571,7 @@ class DnsLoadEngine:
         """Run until the duration elapses or :meth:`stop` is called."""
         cfg = self.config
         loop = asyncio.get_running_loop()
+        loop.set_exception_handler(_ignore_connection_resets)
         self._stop = asyncio.Event()
         self.started_at = time.time()
         self.stats.set_state("running")
@@ -560,13 +602,7 @@ class DnsLoadEngine:
             await self._cancel(pacer)
             await asyncio.sleep(0)  # let the sweeper observe the stop flag
             await self._cancel(sweeper, timeout=2.0)
-            pools = [p for p in self._protocols if not isinstance(p, _QueryProtocol)]
-            self._close_sockets()
-            for pool in pools:
-                await pool.wait_closed()
-            # A closed transport finishes closing on the loop's next turn; without it
-            # the loop can end first and leave the socket for the garbage collector.
-            await asyncio.sleep(0)
+            await self._close_all()
 
         self._expire_all(graceful=True)
         self.ended_at = time.time()
