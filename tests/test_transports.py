@@ -240,6 +240,30 @@ class TestMockTransports(MockCase):
             with self.subTest(transport=transport):
                 self.assertEqual(probe(self.endpoint(transport)), (True, ""))
 
+    def test_the_port_pair_is_found_where_tcp_refuses_the_numbers_udp_picks(self) -> None:
+        """Regression: a Windows CI runner could not start the mock ("no free port
+        number for both UDP and TCP").  Windows reserves ranges of TCP ports, and
+        the mock let UDP pick the number and asked TCP to follow, so it could draw
+        twenty refusals in a row.  Here TCP refuses every number it is handed, as
+        it does one in a reserved range; only its own pick works."""
+
+        class ReservedForTcp(socket.socket):
+            def bind(self, address):
+                if self.type == socket.SOCK_STREAM and address[1] != 0:
+                    raise PermissionError(10013, "access forbidden: the port is in a reserved range")
+                return super().bind(address)
+
+        with unittest.mock.patch.object(socket, "socket", ReservedForTcp):
+            mock = MockAppliance(
+                scenario="good", blocklist=self.catalogue.blocked_domains(), latency_ms=0.0, jitter_ms=0.0, port=0
+            )
+            mock.start()
+        self.addCleanup(mock.stop)
+        self.assertEqual(mock.tcp_port, mock.port)
+        for transport in ("udp", "tcp"):
+            with self.subTest(transport=transport):
+                self.assertEqual(probe(Endpoint(mock.host, mock.port, transport)), (True, ""))
+
     def test_doh_post_and_get_both_answer(self) -> None:
         import base64
         import http.client
