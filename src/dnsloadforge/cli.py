@@ -1317,6 +1317,14 @@ def _idle_until_interrupted() -> None:
         pass
 
 
+def _run_failed(exc: OSError, what: str = "Run") -> None:
+    """Say why a run stopped on a connection or socket error, as preflight says why
+    one cannot start, rather than end in a traceback."""
+    print()
+    print(f"{what} failed:")
+    print(f"  - {exc}")
+
+
 def _run_headless(
     config: RunConfig,
     catalogue: DomainCatalogue,
@@ -1356,6 +1364,13 @@ def _run_headless(
     except KeyboardInterrupt:
         print("\n  interrupted")
         return 130
+    except OSError as exc:
+        # The pool's connections would not open (a server that takes preflight's one
+        # query but turns a pool away, say), or a socket could not be had.
+        _run_failed(exc)
+        if mock is not None:
+            mock.stop()
+        return 2
     finally:
         if record_log is not None:
             record_log.close()
@@ -1425,6 +1440,9 @@ def _run_headless_compare(
         except KeyboardInterrupt:
             print("\n  interrupted")
             break
+        except OSError as exc:
+            _run_failed(exc)
+            return 2
         last = (stats.snapshot(), run_config, sum(r.achieved_qps for r in results))
         summaries.append(summarise_run(last[0], run_config, index=index + 1))
         summaries[-1]["achieved_qps"] = round(last[2], 1)
@@ -1956,6 +1974,9 @@ def cmd_capacity(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\n  interrupted")
         return 130
+    except OSError as exc:
+        _run_failed(exc, what="Search")
+        return 2
     finally:
         if mock is not None:
             mock.stop()

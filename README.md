@@ -391,7 +391,8 @@ again, so a comparison can span days. **Clear** on the Compare page empties it, 
 **Assertions.** `--assert` turns a run into a test: each expression is checked against the
 run when it ends, the results are printed, and the process exits 1 if one fails, so a
 nightly job notices when a filter update starts blocking the sign-in page or slows every
-answer down. In a comparison, each target is checked.
+answer down. In a comparison, each target is checked. A run that cannot start, because
+preflight found a problem or the connections would not open, says why and exits 2.
 
 ```bash
 python -m dnsloadforge --server 10.0.0.10 --qps 2000 --duration 300 --no-dashboard \

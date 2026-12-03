@@ -329,6 +329,39 @@ class TestCommandWiring(unittest.TestCase):
         self.assertEqual(payload["snapshot"]["run"]["target_qps"], 250.0)
         self.assertEqual(payload["snapshot"]["run"]["personas"], 40)
 
+    def test_a_run_whose_connections_will_not_open_says_why(self) -> None:
+        """Regression: when the pool could not open (preflight's one query had got
+        through), `run` ended in a traceback.  It now says why, as preflight does, and
+        stops the mock it started."""
+        args = parse(["run", "--mock", "--duration", "1", "--qps", "10", "--personas", "4", "--no-dashboard"])
+        refused = OSError("cannot connect to 127.0.0.1:53: refused")
+        appliances: list = []
+        setup_mock = cli._setup_mock
+
+        def keep(*given, **named):
+            appliances.append(setup_mock(*given, **named))
+            return appliances[-1]
+
+        buffer = io.StringIO()
+        with mock.patch.object(cli, "_load_lists", return_value=synthetic_catalogue()), mock.patch.object(
+            cli, "_setup_mock", side_effect=keep
+        ), mock.patch.object(cli, "run_threaded", side_effect=refused), contextlib.redirect_stdout(buffer):
+            code = cli.cmd_run(args)
+        self.assertEqual(code, 2)
+        self.assertIn("Run failed:\n  - cannot connect to 127.0.0.1:53: refused", buffer.getvalue())
+        self.assertFalse(appliances[0].running)
+
+    def test_a_comparison_whose_connections_will_not_open_says_why(self) -> None:
+        args = parse(["run", "--target", "quad9", "--target", "familyshield", "--duration", "1", "--no-dashboard"])
+        _, chosen = cli.resolve_targets(args)
+        config = cli.build_config(args, chosen[0])
+        buffer = io.StringIO()
+        with mock.patch.object(cli, "run_threaded", side_effect=OSError("cannot connect to 192.0.2.53:53: timed out")):
+            with contextlib.redirect_stdout(buffer):
+                code = cli._run_headless_compare(config, synthetic_catalogue(), args, chosen)
+        self.assertEqual(code, 2)
+        self.assertIn("Run failed:\n  - cannot connect to 192.0.2.53:53: timed out", buffer.getvalue())
+
     def test_setup_mock_does_nothing_without_the_flag(self) -> None:
         args = parse(["run", "--server", "203.0.113.9"])
         config = RunConfig(server="203.0.113.9", port=53)
