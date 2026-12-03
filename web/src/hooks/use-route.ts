@@ -5,6 +5,7 @@ export const ROUTES = [
   "compare",
   "capacity",
   "checks",
+  "targets",
   "lists",
 ] as const
 export type Route = (typeof ROUTES)[number]

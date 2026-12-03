@@ -1,5 +1,12 @@
-import { DownloadIcon, FileTextIcon, PlayIcon, SquareIcon } from "lucide-react"
+import {
+  DownloadIcon,
+  FileTextIcon,
+  PlayIcon,
+  PlusIcon,
+  SquareIcon,
+} from "lucide-react"
 
+import { AddTargetDialog } from "@/components/add-target-dialog"
 import { useRun } from "@/components/run-context"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -143,7 +150,17 @@ export function RunSetup() {
       <CardContent className="flex flex-col gap-4">
         <div className="grid items-start gap-3 @2xl/main:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
           <Field>
-            <FieldLabel htmlFor="run-target">Test against</FieldLabel>
+            <div className="flex items-center justify-between gap-2">
+              <FieldLabel htmlFor="run-target">Test against</FieldLabel>
+              {run.savedTo && !DEMO ? (
+                <AddTargetDialog>
+                  <Button variant="link" size="xs" className="h-auto p-0">
+                    <PlusIcon />
+                    Add a target
+                  </Button>
+                </AddTargetDialog>
+              ) : null}
+            </div>
             <Select
               value={run.target}
               onValueChange={run.setTarget}

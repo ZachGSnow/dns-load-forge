@@ -425,7 +425,8 @@ non-finite number can never produce invalid JSON.
 
 ## Extending it
 
-* **A new target**: add it to `targets.json` (or `BUILTIN_TARGETS` in `targets.py` for a
+* **A new target**: add it on the dashboard's Targets page or to `targets.json` (or
+  `BUILTIN_TARGETS` in `targets.py` for a
   preset). Declare `blocks` honestly; a target that blocks nothing should say `[]`.
 * **A new theme**: copy a `.dark[data-theme="..."]` block in `web/src/index.css`, change
   the tokens, add it to `THEMES` in `web/src/lib/themes.ts` and to the palette list in

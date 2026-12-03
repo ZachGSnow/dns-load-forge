@@ -312,12 +312,14 @@ export function createDemo(): Demo {
 export const demoTargets: TargetsPayload = {
   active: "Lab appliance",
   server: "10.1.106.5:53",
+  saved_to: "targets.json",
   targets: [
     {
       name: "Lab appliance",
       server: "10.1.106.5",
       port: 53,
       kind: "appliance",
+      source: "saved",
       notes: "The filter under test.",
     },
     {
@@ -326,6 +328,7 @@ export const demoTargets: TargetsPayload = {
       port: 53,
       kind: "public",
       builtin: true,
+      source: "builtin",
       notes: "Quad9 blocks malicious domains with NXDOMAIN.",
     },
     {
@@ -334,6 +337,7 @@ export const demoTargets: TargetsPayload = {
       port: 853,
       kind: "public",
       builtin: true,
+      source: "builtin",
       transport: "tls",
       tls_name: "dns.quad9.net",
       endpoint: "tls://dns.quad9.net:853 (9.9.9.9)",
@@ -345,6 +349,7 @@ export const demoTargets: TargetsPayload = {
       port: 53,
       kind: "public",
       builtin: true,
+      source: "builtin",
       notes: "Blocks malware and phishing with 0.0.0.0.",
     },
     {
@@ -353,6 +358,7 @@ export const demoTargets: TargetsPayload = {
       port: 53,
       kind: "public",
       builtin: true,
+      source: "builtin",
       notes: "Answers blocked names with a block-page address.",
     },
     {
@@ -361,6 +367,7 @@ export const demoTargets: TargetsPayload = {
       port: 443,
       kind: "public",
       builtin: true,
+      source: "builtin",
       transport: "https",
       tls_name: "family.cloudflare-dns.com",
       endpoint: "https://family.cloudflare-dns.com/dns-query (1.1.1.3)",
@@ -372,6 +379,7 @@ export const demoTargets: TargetsPayload = {
       port: 53,
       kind: "public",
       builtin: true,
+      source: "builtin",
       blocks: [],
       notes: "No filtering. A baseline.",
     },

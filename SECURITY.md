@@ -15,7 +15,8 @@ addresses that come back. Even so:
   `--no-network` leaves those out.
 * A resolver you do not own is somebody else's infrastructure. Public targets are held to
   100 queries per second unless you pass `--allow-public-target`, whether they are named
-  by address or, for DNS over HTTPS and TLS, by the name on their certificate. Only test
+  by address or, for DNS over HTTPS and TLS, by the name on their certificate, and whatever
+  `kind` a targets file gives a well-known one. Only test
   services you are authorised to test, and ask a vendor before pushing hard on a shared
   service.
 * `capacity` raises the load until the target breaks one of your limits. On a resolver in
@@ -42,6 +43,11 @@ reachable only from the machine that runs it:
   (by hash) and lets it talk to this server and nothing else, and it refuses to be framed
   by another site, so its Start button cannot be clickjacked.
 * Everything the page renders from the network is inserted as text, never markup.
+* Adding or removing a target on the Targets page writes your targets file
+  (`targets.json`), under the same screening as every other write. The page can set a
+  target's fields but never `ca_file`, so it cannot choose which file on the machine is
+  trusted; it will not change a file it cannot read, and it replaces the file in one step,
+  so a failure leaves the old one.
 * The report at `/report` is served with a policy that admits no script at all, and holds
   only the current session's runs: saved runs from earlier sessions, which may be another
   client's, are left out. The run history itself (`history.jsonl`) names the targets you
@@ -70,5 +76,6 @@ running it.
 ## Secrets
 
 This repository contains no credentials. Your own targets live in a gitignored
-`targets.json` created from `targets.example.json`. Every push is scanned with
+`targets.json`, written by the dashboard's Targets page or by hand from
+`targets.example.json`. Every push is scanned with
 [gitleaks](https://github.com/gitleaks/gitleaks).

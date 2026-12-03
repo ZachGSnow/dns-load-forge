@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to targets.json (or pass --targets FILE). A target in this file replaces a built-in preset of the same name. Run `python -m dnsloadforge targets` to see everything that is available.",
+  "_comment": "Copy to targets.json (or pass --targets FILE); the dashboard's Targets page adds to and removes from that file too. A target in this file replaces a built-in preset of the same name. Run `python -m dnsloadforge targets` to see everything that is available.",
   "targets": [
     {
       "name": "Office DNS filter",

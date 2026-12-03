@@ -49,43 +49,14 @@ from .targets import (
     Target,
     adhoc_target,
     find_target,
+    is_public_resolver,
     load_targets,
     public_target_problem,
+    targets_file,
 )
 from .transports import Endpoint, parse_doh_url, probe
 
 __all__ = ["main", "build_parser"]
-
-#: Resolvers that belong to somebody else.  A load test against these is abuse of a
-#: third party's infrastructure, gets the source IP null-routed, and tells you
-#: nothing about your own appliance, so it takes an explicit override.
-PUBLIC_RESOLVERS = frozenset(
-    {
-        "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
-        "208.67.222.222", "208.67.220.220", "64.6.64.6", "64.6.65.6", "77.88.8.8",
-        "94.140.14.14", "94.140.15.15", "76.76.2.0", "185.228.168.9", "156.154.70.1",
-        # The filtered variants of the same services.
-        "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "208.67.222.123", "208.67.220.123",
-        "9.9.9.10", "9.9.9.11", "149.112.112.10", "149.112.112.11", "94.140.14.15", "94.140.15.16",
-    }
-)
-
-#: The same services by the names their DoH and DoT certificates carry, so the
-#: guard holds when a run is aimed at a URL rather than an address.
-PUBLIC_RESOLVER_NAMES = frozenset(
-    {
-        "dns.google", "dns.google.com", "cloudflare-dns.com", "one.one.one.one",
-        "security.cloudflare-dns.com", "family.cloudflare-dns.com", "dns.quad9.net",
-        "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net", "doh.opendns.com",
-        "doh.familyshield.opendns.com", "dns.adguard-dns.com", "family.adguard-dns.com",
-        "unfiltered.adguard-dns.com", "dns.nextdns.io", "doh.cleanbrowsing.org",
-    }
-)
-
-
-def is_public_resolver(server: str, tls_name: str = "") -> bool:
-    """A well-known public resolver, by address or by certificate name."""
-    return server in PUBLIC_RESOLVERS or server.lower() in PUBLIC_RESOLVER_NAMES or tls_name.lower() in PUBLIC_RESOLVER_NAMES
 
 COMMANDS = ("run", "serve", "lists", "targets", "mock", "bench", "doctor", "checks", "capacity")
 
@@ -1022,7 +993,8 @@ def cmd_targets(args: argparse.Namespace) -> int:
     _print_table(("name", "endpoint", "via", "kind", "expected to block", "from"), rows)
     print()
     print("  Presets describe each service's published behaviour -- check it against current")
-    print("  documentation before relying on a verdict. Add your own in targets.json.")
+    print("  documentation before relying on a verdict. Add your own on the dashboard's Targets")
+    print("  page or in targets.json.")
     return 0
 
 
@@ -1251,6 +1223,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         allow_public_target=getattr(args, "allow_public_target", False),
         start_payload={"targets": [t.name for t in chosen]} if len(chosen) > 1 else None,
         history_path=_history_path(args),
+        targets_path=targets_file(getattr(args, "targets", None)).resolve(),
     )
     print()
     print(f"  dashboard       {server.url}")
@@ -1700,8 +1673,8 @@ safely. Keep this window open while you use it; close it to stop.
 The first start downloads the public domain lists (about 40 MB) before the
 dashboard opens, which can take a few minutes; after that it starts in seconds.
 
-To test your own filter, describe it in targets.json in this folder (copy
-targets.example.json) and start again, or run from a terminal here:
+To test your own filter, add it on the dashboard's Targets page (it is saved
+in targets.json in this folder), or run from a terminal here:
     .\\dnsloadforge.exe --server 10.0.0.10
     .\\dnsloadforge.exe --help
 """
@@ -2013,6 +1986,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cache_dir=getattr(args, "cache_dir", None),
         allow_public_target=getattr(args, "allow_public_target", False),
         history_path=_history_path(args),
+        targets_path=targets_file(getattr(args, "targets", None)).resolve(),
     )
     print()
     print(f"  dashboard       {server.url}  (press Start to begin)")

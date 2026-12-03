@@ -13,6 +13,7 @@ import { ChecksPage } from "@/pages/checks"
 import { ComparePage } from "@/pages/compare"
 import { ListsPage } from "@/pages/lists"
 import { LivePage } from "@/pages/live"
+import { TargetsPage } from "@/pages/targets"
 
 export function App() {
   const [route, navigate] = useRoute()
@@ -37,6 +38,8 @@ export function App() {
                 <CapacityPage />
               ) : route === "checks" ? (
                 <ChecksPage />
+              ) : route === "targets" ? (
+                <TargetsPage />
               ) : route === "lists" ? (
                 <ListsPage />
               ) : (
