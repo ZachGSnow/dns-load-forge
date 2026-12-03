@@ -50,7 +50,17 @@ from .engine import DnsLoadEngine, RunResult, run_threaded
 from .history import HistoryStore
 from .spec import RunConfig
 from .stats import RecordLog, StatsAggregator
-from .targets import Target, adhoc_target, find_target, public_target_problem
+from .targets import (
+    BUILTIN_TARGETS,
+    Target,
+    adhoc_target,
+    dashboard_target,
+    find_target,
+    public_target_problem,
+    remove_saved_target,
+    save_target,
+    saved_target_names,
+)
 
 __all__ = [
     "RunController",
@@ -217,10 +227,18 @@ class RunController:
         record_sample: float = 1.0,
         log: Callable[[str], None] = print,
         history_path: str | Path | None = None,
+        targets_path: str | Path | None = None,
     ) -> None:
         self.config = config
         self.catalogue = catalogue
+        #: Replaced, never changed in place, so a reader holding the old list is safe.
         self.targets: list[Target] = list(targets or [])
+        #: Where targets added on the dashboard are saved; None when they cannot be.
+        self._targets_path = Path(targets_path) if targets_path else None
+        self._targets_lock = threading.Lock()
+        #: The names in the targets file, which tell a saved target from this
+        #: session's own (the mock, a bare --server) and from a preset.
+        self._saved_names = saved_target_names(self._targets_path) if self._targets_path else set()
         self._catalogue_loader = catalogue_loader
         self._cache_dir = cache_dir
         self._allow_public_target = allow_public_target
@@ -307,10 +325,69 @@ class RunController:
 
     def targets_payload(self) -> dict:
         return {
-            "targets": [t.as_dict() for t in self.targets],
+            "targets": [self._target_dict(t) for t in self.targets],
             "active": self.config.target_name,
             "server": self.config.target,
+            "saved_to": str(self._targets_path or ""),
         }
+
+    def _target_dict(self, target: Target) -> dict:
+        if target.builtin:
+            source = "builtin"
+        else:
+            source = "saved" if target.name.lower() in self._saved_names else "session"
+        return {**target.as_dict(), "source": source}
+
+    def add_target(self, fields: dict) -> dict:
+        """Save a target from the dashboard in the targets file and offer it at once."""
+        path = self._targets_path
+        if path is None:
+            return {"ok": False, "message": "this session has no targets file to save to"}
+        with self._targets_lock:
+            try:
+                target = dashboard_target(fields)
+                clash = next((t for t in self.targets if t.name.lower() == target.name.lower()), None)
+                if clash is not None and clash.builtin:
+                    raise ValueError(f"{clash.name} is a built-in preset; give yours another name")
+                if clash is not None:
+                    raise ValueError(f"there is already a target named {clash.name}")
+                save_target(path, target)
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+            self._saved_names.add(target.name.lower())
+            self.targets = [*self.targets, target]
+        self._log(f"saved target {target.name!r} in {path}")
+        return {"ok": True, "message": f"Saved {target.name} in {path.name}.", "target": self._target_dict(target)}
+
+    def remove_target(self, name: str) -> dict:
+        """Take a saved target out of the targets file.  A preset it replaced comes
+        back; a run already under way keeps going, aimed as it was."""
+        path = self._targets_path
+        with self._targets_lock:
+            current = next((t for t in self.targets if t.name.lower() == name.strip().lower()), None)
+            if current is None:
+                return {"ok": False, "message": f"there is no target named {name!r}"}
+            if current.builtin:
+                return {"ok": False, "message": f"{current.name} is a built-in preset and cannot be removed"}
+            if path is None or current.name.lower() not in self._saved_names:
+                return {
+                    "ok": False,
+                    "message": f"{current.name} comes from how this session was started, not from a targets file, "
+                    "so it lasts until the dashboard closes",
+                }
+            try:
+                remove_saved_target(path, current.name)
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+            self._saved_names.discard(current.name.lower())
+            preset = next((t for t in BUILTIN_TARGETS if t.name.lower() == current.name.lower()), None)
+            index = self.targets.index(current)
+            self.targets = [*self.targets[:index], *([preset] if preset else []), *self.targets[index + 1 :]]
+        self._log(f"removed target {current.name!r} from {path}")
+        message = f"Removed {current.name} from {path.name}."
+        if preset is not None:
+            message += " The built-in preset of that name is back."
+        return {"ok": True, "message": message}
 
     def history_payload(self) -> dict:
         with self._lock:
@@ -1207,6 +1284,14 @@ class _Handler(BaseHTTPRequestHandler):
                     self._error_json(HTTPStatus.BAD_REQUEST, "slugs must be a list of source names")
                     return
                 self._send_json(self.controller.refresh_sources(slugs or None))
+            elif route == "/api/targets/add":
+                self._send_json(self.controller.add_target(payload))
+            elif route == "/api/targets/remove":
+                name = payload.get("name")
+                if not isinstance(name, str):
+                    self._error_json(HTTPStatus.BAD_REQUEST, "send {\"name\": string}")
+                    return
+                self._send_json(self.controller.remove_target(name))
             elif route == "/api/sources/enabled":
                 slug, enabled = payload.get("slug"), payload.get("enabled")
                 if not isinstance(slug, str) or not isinstance(enabled, bool):
@@ -1415,6 +1500,7 @@ def serve(
     allow_public_target: bool = False,
     start_payload: dict | None = None,
     history_path: str | Path | None = None,
+    targets_path: str | Path | None = None,
 ) -> tuple[DashboardServer, RunController]:
     """Start the dashboard and return the live server.
 
@@ -1434,6 +1520,7 @@ def serve(
         record_sample=record_sample,
         log=log,
         history_path=history_path,
+        targets_path=targets_path,
     )
     server = DashboardServer((host, port), controller)
     thread = threading.Thread(target=server.serve_forever, name="dnsloadforge-http", daemon=True)

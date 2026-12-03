@@ -6,6 +6,7 @@ import {
   InfoIcon,
   ListChecksIcon,
   RadarIcon,
+  ServerIcon,
 } from "lucide-react"
 import type * as React from "react"
 
@@ -56,6 +57,12 @@ export const NAV: {
     label: "Checks",
     description: "Identity, bypass, encrypted DNS, DNSSEC and SafeSearch",
     icon: ListChecksIcon,
+  },
+  {
+    route: "targets",
+    label: "Targets",
+    description: "The filters you test, and the presets to compare them with",
+    icon: ServerIcon,
   },
   {
     route: "lists",

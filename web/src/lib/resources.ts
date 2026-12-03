@@ -17,6 +17,7 @@ import type {
   ControlResponse,
   HistoryPayload,
   ListsPayload,
+  NewTarget,
   SourcesPayload,
   TargetsPayload,
 } from "@/lib/schema"
@@ -109,6 +110,23 @@ export async function setSourceEnabled(
   return describe(
     enabled ? "enable" : "disable",
     await postJSON<ControlResponse>("/api/sources/enabled", { slug, enabled })
+  )
+}
+
+/** Save a target in the targets file; the server checks it as it checks the file. */
+export async function addTarget(target: NewTarget): Promise<ActionResult> {
+  if (DEMO) return DEMO_RESULT
+  return describe(
+    "save",
+    await postJSON<ControlResponse>("/api/targets/add", target)
+  )
+}
+
+export async function removeTarget(name: string): Promise<ActionResult> {
+  if (DEMO) return DEMO_RESULT
+  return describe(
+    "remove",
+    await postJSON<ControlResponse>("/api/targets/remove", { name })
   )
 }
 

@@ -15,6 +15,8 @@ import type { ConfigPayload, Target } from "@/lib/schema"
 
 interface RunContextValue {
   targets: Target[]
+  /** The targets file new targets are saved in; empty when they cannot be. */
+  savedTo: string
   config: ConfigPayload | null
   target: string
   setTarget: (name: string) => void
@@ -62,6 +64,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     () => targetsPayload?.targets ?? [],
     [targetsPayload]
   )
+  const savedTo = targetsPayload?.saved_to ?? ""
   const qps = qpsInput ?? (config ? String(config.target_qps ?? 1000) : "")
   const duration =
     durationInput ?? (config ? String(config.duration_s ?? 0) : "")
@@ -112,6 +115,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
   const value = React.useMemo<RunContextValue>(
     () => ({
       targets,
+      savedTo,
       config,
       target,
       setTarget,
@@ -127,6 +131,7 @@ export function RunProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       targets,
+      savedTo,
       config,
       target,
       qps,

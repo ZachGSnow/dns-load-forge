@@ -23,16 +23,18 @@ so each target carries its own:
     address) and ``doh_path``.  ``"url": "https://dns.example/dns-query"`` sets
     all three at once.  ``ca_file`` trusts an appliance's own CA.
 
-Targets live in a ``targets.json`` file; a few well-known public filters are
-built in as starting points, over plain DNS and encrypted.  Built-in presets
-describe published behaviour and should be checked against the service's current
-documentation before you rely on a verdict.
+Targets live in a ``targets.json`` file, which the dashboard's Targets page can
+add to and remove from; a few well-known public filters are built in as starting
+points, over plain DNS and encrypted.  Built-in presets describe published
+behaviour and should be checked against the service's current documentation
+before you rely on a verdict.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -45,11 +47,22 @@ __all__ = [
     "BUILTIN_TARGETS",
     "BLOCK_CATEGORIES",
     "PUBLIC_QPS_LIMIT",
+    "PUBLIC_RESOLVERS",
+    "PUBLIC_RESOLVER_NAMES",
     "TARGET_KINDS",
+    "DEFAULT_TARGETS_FILE",
+    "DASHBOARD_FIELDS",
+    "MAX_SAVED_TARGETS",
+    "is_public_resolver",
+    "targets_file",
     "load_targets",
     "find_target",
     "adhoc_target",
     "public_target_problem",
+    "dashboard_target",
+    "save_target",
+    "remove_saved_target",
+    "saved_target_names",
 ]
 
 TARGET_KINDS = ("appliance", "public")
@@ -57,6 +70,37 @@ TARGET_KINDS = ("appliance", "public")
 #: Above this rate a ``public`` target needs ``--allow-public-target``.  A shared
 #: cloud resolver is somebody else's infrastructure.
 PUBLIC_QPS_LIMIT = 100.0
+
+#: Resolvers that belong to somebody else.  A load test against these is abuse of a
+#: third party's infrastructure, gets the source IP null-routed, and tells you
+#: nothing about your own appliance, so it takes an explicit override.
+PUBLIC_RESOLVERS = frozenset(
+    {
+        "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
+        "208.67.222.222", "208.67.220.220", "64.6.64.6", "64.6.65.6", "77.88.8.8",
+        "94.140.14.14", "94.140.15.15", "76.76.2.0", "185.228.168.9", "156.154.70.1",
+        # The filtered variants of the same services.
+        "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "208.67.222.123", "208.67.220.123",
+        "9.9.9.10", "9.9.9.11", "149.112.112.10", "149.112.112.11", "94.140.14.15", "94.140.15.16",
+    }
+)
+
+#: The same services by the names their DoH and DoT certificates carry, so the
+#: guard holds when a run is aimed at a URL rather than an address.
+PUBLIC_RESOLVER_NAMES = frozenset(
+    {
+        "dns.google", "dns.google.com", "cloudflare-dns.com", "one.one.one.one",
+        "security.cloudflare-dns.com", "family.cloudflare-dns.com", "dns.quad9.net",
+        "dns9.quad9.net", "dns10.quad9.net", "dns11.quad9.net", "doh.opendns.com",
+        "doh.familyshield.opendns.com", "dns.adguard-dns.com", "family.adguard-dns.com",
+        "unfiltered.adguard-dns.com", "dns.nextdns.io", "doh.cleanbrowsing.org",
+    }
+)
+
+
+def is_public_resolver(server: str, tls_name: str = "") -> bool:
+    """A well-known public resolver, by address or by certificate name."""
+    return server in PUBLIC_RESOLVERS or server.lower() in PUBLIC_RESOLVER_NAMES or tls_name.lower() in PUBLIC_RESOLVER_NAMES
 
 BLOCK_CATEGORIES: tuple[str, ...] = tuple(
     category for category, expect in CATEGORY_EXPECTED.items() if expect == "block"
@@ -360,6 +404,16 @@ BUILTIN_TARGETS: tuple[Target, ...] = (
 # ---------------------------------------------------------------------------
 
 
+#: The targets file a run reads unless ``--targets`` names another, in the folder
+#: it runs from: beside the executable when it is double-clicked.
+DEFAULT_TARGETS_FILE = "targets.json"
+
+
+def targets_file(path: str | Path | None = None) -> Path:
+    """The targets file for ``--targets path``: that file, or the default."""
+    return Path(path) if path is not None else Path(DEFAULT_TARGETS_FILE)
+
+
 def load_targets(path: str | Path | None = None) -> list[Target]:
     """Built-in presets plus any targets in ``path``.
 
@@ -370,15 +424,9 @@ def load_targets(path: str | Path | None = None) -> list[Target]:
     merged: dict[str, Target] = {t.name.lower(): t for t in BUILTIN_TARGETS}
 
     explicit = path is not None
-    file = Path(path) if explicit else Path("targets.json")
+    file = targets_file(path)
     if file.exists():
-        try:
-            data = json.loads(file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"cannot read targets file {file}: {exc}") from exc
-        entries = data.get("targets") if isinstance(data, dict) else data
-        if not isinstance(entries, list):
-            raise ValueError(f"{file}: expected a list of targets or an object with a 'targets' list")
+        _, entries = _read_targets_file(file)
         for entry in entries:
             target = Target.from_dict(entry)
             merged[target.name.lower()] = target
@@ -386,6 +434,22 @@ def load_targets(path: str | Path | None = None) -> list[Target]:
         raise ValueError(f"targets file not found: {file}")
 
     return list(merged.values())
+
+
+def _read_targets_file(file: Path) -> tuple[object, list]:
+    """The file as parsed and its list of entries, or ``(None, [])`` when there is
+    no file.  A byte order mark, which Windows editors and PowerShell can write, is
+    accepted."""
+    if not file.exists():
+        return None, []
+    try:
+        data = json.loads(file.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read targets file {file}: {exc}") from exc
+    entries = data.get("targets") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise ValueError(f"{file}: expected a list of targets or an object with a 'targets' list")
+    return data, list(entries)
 
 
 def find_target(name: str, targets: list[Target]) -> Target:
@@ -437,8 +501,14 @@ def adhoc_target(
 
 
 def public_target_problem(target: Target, qps: float, allow: bool) -> str:
-    """The reason a run against ``target`` should not start, or ``""``."""
-    if not target.is_public or allow or qps <= PUBLIC_QPS_LIMIT:
+    """The reason a run against ``target`` should not start, or ``""``.
+
+    A well-known public resolver is guarded whatever kind its entry declares, as
+    the command line's preflight guards it, so calling one an appliance in a
+    targets file does not lift the limit for a run started from the dashboard.
+    """
+    guarded = target.is_public or is_public_resolver(target.server, target.tls_name)
+    if not guarded or allow or qps <= PUBLIC_QPS_LIMIT:
         return ""
     return (
         f"{target.name} ({target.server}) is a public resolver, not your own appliance. Driving it at "
@@ -446,3 +516,165 @@ def public_target_problem(target: Target, qps: float, allow: bool) -> str:
         f"your own filter. Lower --qps to {PUBLIC_QPS_LIMIT:g} or below, rehearse with --mock, or pass "
         f"--allow-public-target if you are authorised to test this service."
     )
+
+
+# ---------------------------------------------------------------------------
+# saving from the dashboard
+# ---------------------------------------------------------------------------
+
+#: The most targets the dashboard keeps in a targets file: far more than a
+#: comparison can use, and a bound on what a runaway page could write.
+MAX_SAVED_TARGETS = 200
+
+#: What the dashboard may set on a target it saves.  ``ca_file`` is not among them:
+#: which file on this machine to trust is for the targets file itself to say, not
+#: for a web page.
+DASHBOARD_FIELDS = (
+    "name", "server", "url", "port", "transport", "tls_name", "doh_path",
+    "kind", "blocks", "sinkhole_ips", "sinkhole_cidrs", "notes",
+)
+
+_NOTES_LIMIT = 500
+
+_NEW_FILE_COMMENT = (
+    "Your own targets. The dashboard's Targets page adds and removes entries here, and you can edit "
+    "this file by hand too: targets.example.json shows every field. A target here replaces a built-in "
+    "preset of the same name."
+)
+
+
+def dashboard_target(fields: dict) -> Target:
+    """A target from the dashboard's form, checked as a file entry is and more
+    strictly: only :data:`DASHBOARD_FIELDS`, each of the right type, and a
+    well-known public resolver only as a public one, so its NXDOMAIN for internal
+    names is not scored as a failure."""
+    if not isinstance(fields, dict):
+        raise ValueError("send the target as a JSON object")
+    unknown = sorted(set(fields) - set(DASHBOARD_FIELDS))
+    if "ca_file" in unknown:
+        raise ValueError("a CA file is set in the targets file itself, not from the dashboard")
+    if unknown:
+        raise ValueError(f"unknown target fields: {', '.join(unknown)}")
+    for key in ("name", "server", "url", "transport", "tls_name", "doh_path", "kind", "notes"):
+        if key in fields and not isinstance(fields[key], str):
+            raise ValueError(f"{key} must be text")
+    port = fields.get("port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
+        raise ValueError("port must be a whole number")
+    for key in ("blocks", "sinkhole_ips", "sinkhole_cidrs"):
+        value = fields.get(key)
+        if value is not None and not (isinstance(value, list) and all(isinstance(item, str) for item in value)):
+            raise ValueError(f"{key} must be a list of text")
+    # Blank optional text means "not given", as an empty form field does.
+    cleaned: dict = {}
+    for key, value in fields.items():
+        if isinstance(value, str):
+            value = value.strip()
+            if not value and key not in ("name", "server"):
+                continue
+        elif isinstance(value, list):
+            value = [item.strip() for item in value if item.strip()]
+        cleaned[key] = value
+    if len(cleaned.get("notes", "")) > _NOTES_LIMIT:
+        raise ValueError(f"notes are limited to {_NOTES_LIMIT} characters")
+    target = Target.from_dict(cleaned)
+    if target.blocks is not None:
+        # Every category is the default, which also covers any added later.
+        chosen = [category for category in BLOCK_CATEGORIES if category in target.blocks]
+        target.blocks = None if len(chosen) == len(BLOCK_CATEGORIES) else chosen
+    target.sinkhole_ips = list(dict.fromkeys(target.sinkhole_ips))
+    target.sinkhole_cidrs = list(dict.fromkeys(target.sinkhole_cidrs))
+    if not target.is_public and is_public_resolver(target.server, target.tls_name):
+        raise ValueError(
+            f"{target.tls_name or target.server} is a well-known public resolver: add it as a public resolver, "
+            "so its NXDOMAIN for internal names is not counted against it"
+        )
+    return target
+
+
+def _file_entry(target: Target) -> dict:
+    """A saved target as the file holds it: what it needs, in the order a person
+    reads it."""
+    entry: dict = {"name": target.name, "server": target.server, "port": target.port}
+    if target.transport != "udp":
+        entry["transport"] = target.transport
+    if target.transport in ("tls", "https", "http") and target.tls_name:
+        entry["tls_name"] = target.tls_name
+    if target.transport in ("https", "http"):
+        entry["doh_path"] = target.doh_path
+    entry["kind"] = target.kind
+    if target.blocks is not None:
+        entry["blocks"] = list(target.blocks)
+    if target.sinkhole_ips:
+        entry["sinkhole_ips"] = list(target.sinkhole_ips)
+    if target.sinkhole_cidrs:
+        entry["sinkhole_cidrs"] = list(target.sinkhole_cidrs)
+    if target.notes:
+        entry["notes"] = target.notes
+    return entry
+
+
+def _write_targets_file(file: Path, data: object, entries: list) -> None:
+    """Replace the file in one step, keeping its shape and everything else in it, so
+    a failure part way through leaves the old file as it was."""
+    if isinstance(data, dict):
+        document: object = {**data, "targets": entries}
+    elif isinstance(data, list):
+        document = entries
+    else:
+        document = {"_comment": _NEW_FILE_COMMENT, "targets": entries}
+    temporary = file.with_name(file.name + ".tmp")
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(document, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        os.replace(temporary, file)
+    except OSError as exc:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise ValueError(f"could not save {file}: {exc}") from exc
+
+
+def save_target(path: str | Path, target: Target) -> None:
+    """Add ``target`` to the targets file at ``path``, creating the file if need be.
+
+    Everything already in the file stays as it was.  The file is left alone when it
+    already names this target, holds :data:`MAX_SAVED_TARGETS`, or has an entry
+    that would not load: adding to it would hide that until the next start.
+    """
+    file = Path(path)
+    data, entries = _read_targets_file(file)
+    for entry in entries:
+        try:
+            existing = Target.from_dict(entry)
+        except ValueError as exc:
+            raise ValueError(f"{file} has an entry that does not load ({exc}); fix it, then try again") from None
+        if existing.name.lower() == target.name.lower():
+            raise ValueError(f"{file.name} already has a target named {existing.name!r}")
+    if len(entries) >= MAX_SAVED_TARGETS:
+        raise ValueError(f"{file.name} already holds {MAX_SAVED_TARGETS} targets; remove some first")
+    _write_targets_file(file, data, [*entries, _file_entry(target)])
+
+
+def remove_saved_target(path: str | Path, name: str) -> bool:
+    """Take the target called ``name`` (in any case) out of the targets file at
+    ``path``.  Returns whether the file had it; a file that did not is untouched."""
+    file = Path(path)
+    data, entries = _read_targets_file(file)
+    wanted = name.lower()
+    kept = [e for e in entries if not (isinstance(e, dict) and str(e.get("name", "")).lower() == wanted)]
+    if len(kept) == len(entries):
+        return False
+    _write_targets_file(file, data, kept)
+    return True
+
+
+def saved_target_names(path: str | Path) -> set[str]:
+    """The names, lower-cased, in the targets file at ``path``: none when there is
+    no file or it cannot be read."""
+    try:
+        _, entries = _read_targets_file(Path(path))
+    except ValueError:
+        return set()
+    return {str(e.get("name", "")).lower() for e in entries if isinstance(e, dict)}

@@ -30,12 +30,17 @@ from dnsloadforge.server import RunController, serve  # noqa: E402
 from dnsloadforge.spec import Category, Outcome, RunConfig, SinkholeSet  # noqa: E402
 from dnsloadforge.stats import StatsAggregator  # noqa: E402
 from dnsloadforge.targets import (  # noqa: E402
+    BLOCK_CATEGORIES,
     BUILTIN_TARGETS,
+    MAX_SAVED_TARGETS,
     Target,
     adhoc_target,
+    dashboard_target,
     find_target,
     load_targets,
     public_target_problem,
+    remove_saved_target,
+    save_target,
 )
 
 
@@ -180,6 +185,133 @@ class TestPublicTargetGuard(unittest.TestCase):
 
     def test_an_appliance_is_never_refused(self) -> None:
         self.assertEqual(public_target_problem(Target(name="x", server="10.0.0.1"), 50_000.0, allow=False), "")
+
+    def test_a_well_known_public_resolver_is_guarded_even_when_called_an_appliance(self) -> None:
+        """Regression: the dashboard's guard trusted the declared kind, so a targets
+        file entry calling 8.8.8.8 an appliance could be driven at any rate from the
+        page, though the command line's preflight refused the same run."""
+        by_address = Target(name="Not mine", server="8.8.8.8")
+        by_name = Target(name="Not mine either", server="192.0.2.1", transport="https", tls_name="dns.google")
+        for target in (by_address, by_name):
+            with self.subTest(target=target.name):
+                self.assertIn("public resolver", public_target_problem(target, 5_000.0, allow=False))
+                self.assertEqual(public_target_problem(target, 5_000.0, allow=True), "")
+                self.assertEqual(public_target_problem(target, 100.0, allow=False), "")
+
+
+class TestSavingTargets(unittest.TestCase):
+    """What the dashboard's Targets page writes, and what it refuses to write."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = pathlib.Path(folder.name) / "targets.json"
+
+    def write(self, document: object) -> bytes:
+        self.path.write_text(json.dumps(document, indent=4), encoding="utf-8")
+        return self.path.read_bytes()
+
+    def test_a_saved_target_loads_back_as_it_was_entered(self) -> None:
+        target = dashboard_target({
+            "name": "  Office DoH ", "url": "https://dns.example.net/dns-query", "server": "192.0.2.53",
+            "kind": "appliance", "blocks": ["block_malware", "block_phishing"],
+            "sinkhole_ips": [" 192.0.2.250 ", ""], "sinkhole_cidrs": ["198.51.100.0/24"], "notes": "Lab unit",
+        })
+        save_target(self.path, target)
+        loaded = find_target("Office DoH", load_targets(self.path))
+        self.assertEqual(loaded.as_dict(), target.as_dict())
+        self.assertEqual(loaded.endpoint, "https://dns.example.net/dns-query (192.0.2.53)")
+        self.assertEqual(loaded.sinkhole_ips, ["192.0.2.250"])
+        document = json.loads(self.path.read_text(encoding="ascii"))
+        self.assertIn("Targets page", document["_comment"], "a new file says what writes to it")
+
+    def test_every_category_is_saved_as_the_default(self) -> None:
+        target = dashboard_target({"name": "Filter", "server": "192.0.2.53", "blocks": list(BLOCK_CATEGORIES)})
+        self.assertIsNone(target.blocks)
+        save_target(self.path, target)
+        self.assertNotIn("blocks", json.loads(self.path.read_text())["targets"][0])
+
+    def test_saving_keeps_the_rest_of_the_file_as_it_was(self) -> None:
+        mine = {"name": "Office filter", "server": "10.0.0.53", "ca_file": "corp.pem", "owner": "network team"}
+        self.write({"_comment": "mine", "targets": [mine], "version": 2})
+        save_target(self.path, dashboard_target({"name": "Second filter", "server": "192.0.2.53"}))
+        document = json.loads(self.path.read_text())
+        self.assertEqual((document["_comment"], document["version"]), ("mine", 2))
+        self.assertEqual(document["targets"][0], mine, "an entry the page did not write is left exactly as it was")
+        self.assertEqual([t["name"] for t in document["targets"]], ["Office filter", "Second filter"])
+        # A file that is a bare list stays one.
+        self.write([mine])
+        save_target(self.path, dashboard_target({"name": "Second filter", "server": "192.0.2.53"}))
+        self.assertIsInstance(json.loads(self.path.read_text()), list)
+
+    def test_a_file_that_does_not_load_is_never_written_over(self) -> None:
+        new = dashboard_target({"name": "Second filter", "server": "192.0.2.53"})
+        for document in ("{not json", {"targets": "nope"}, {"targets": [{"name": "no server"}]}):
+            with self.subTest(document=document):
+                if isinstance(document, str):
+                    self.path.write_text(document, encoding="utf-8")
+                    before = self.path.read_bytes()
+                else:
+                    before = self.write(document)
+                with self.assertRaises(ValueError):
+                    save_target(self.path, new)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_name_the_file_already_has_is_refused_in_any_case(self) -> None:
+        before = self.write({"targets": [{"name": "Office Filter", "server": "10.0.0.53"}]})
+        with self.assertRaises(ValueError) as caught:
+            save_target(self.path, dashboard_target({"name": "office filter", "server": "192.0.2.53"}))
+        self.assertIn("already has", str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_the_file_is_bounded(self) -> None:
+        self.write({"targets": [{"name": f"Filter {n}", "server": "10.0.0.53"} for n in range(MAX_SAVED_TARGETS)]})
+        with self.assertRaises(ValueError):
+            save_target(self.path, dashboard_target({"name": "One more", "server": "192.0.2.53"}))
+
+    def test_removing_takes_out_that_target_and_nothing_else(self) -> None:
+        self.write({"_comment": "mine", "targets": [
+            {"name": "Keep", "server": "10.0.0.1"}, {"name": "Drop me", "server": "10.0.0.2"},
+        ]})
+        self.assertTrue(remove_saved_target(self.path, "DROP ME"))
+        document = json.loads(self.path.read_text())
+        self.assertEqual((document["_comment"], [t["name"] for t in document["targets"]]), ("mine", ["Keep"]))
+        before = self.path.read_bytes()
+        self.assertFalse(remove_saved_target(self.path, "Not there"))
+        self.assertEqual(self.path.read_bytes(), before, "a file without the name is not rewritten")
+
+    def test_a_byte_order_mark_is_accepted(self) -> None:
+        """Windows PowerShell's Set-Content -Encoding UTF8 starts the file with one."""
+        self.path.write_bytes(b"\xef\xbb\xbf" + json.dumps([{"name": "Office", "server": "10.0.0.53"}]).encode())
+        self.assertEqual(find_target("Office", load_targets(self.path)).server, "10.0.0.53")
+        save_target(self.path, dashboard_target({"name": "Second filter", "server": "192.0.2.53"}))
+        self.assertEqual(len(json.loads(self.path.read_text(encoding="utf-8"))), 2)
+
+    def test_the_dashboard_sets_only_what_a_form_can(self) -> None:
+        bad = [
+            ({"name": "x", "server": "10.0.0.1", "ca_file": "C:/Windows/evil.pem"}, "CA file"),
+            ({"name": "x", "server": "10.0.0.1", "builtin": True}, "unknown"),
+            ({"name": "x", "server": "10.0.0.1", "port": "53"}, "port"),
+            ({"name": "x", "server": "10.0.0.1", "port": True}, "port"),
+            ({"name": "x", "server": "10.0.0.1", "blocks": "block_ads"}, "blocks"),
+            ({"name": "x", "server": "10.0.0.1", "notes": 5}, "notes"),
+            ({"name": "x", "server": "10.0.0.1", "notes": "n" * 501}, "notes"),
+            ({"name": "x", "server": "10.0.0.1", "transport": "http"}, "plain HTTP"),
+            (["not", "an", "object"], "JSON object"),
+        ]
+        for fields, problem in bad:
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError) as caught:
+                    dashboard_target(fields)  # type: ignore[arg-type]
+                self.assertIn(problem, str(caught.exception))
+
+    def test_a_well_known_public_resolver_is_added_as_a_public_one(self) -> None:
+        for fields in ({"server": "8.8.8.8"}, {"url": "https://dns.google/dns-query"}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError) as caught:
+                    dashboard_target({"name": "Google", **fields})
+                self.assertIn("add it as a public resolver", str(caught.exception))
+                self.assertTrue(dashboard_target({"name": "Google", "kind": "public", **fields}).is_public)
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +648,133 @@ class TestDashboardScreening(unittest.TestCase):
         self.assertEqual(status, 400)
         status, _ = self.request("POST", "/api/sources/refresh", {"slugs": "all"}, self.same_origin())
         self.assertEqual(status, 400)
+
+
+class TestDashboardTargets(unittest.TestCase):
+    """Adding and removing targets on the dashboard: saved in the targets file, offered
+    at once, and screened like every other write."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = pathlib.Path(folder.name) / "targets.json"
+        self.session = Target(name="Mock appliance", server="127.0.0.1", port=5300)
+
+    def controller(self, **overrides) -> RunController:
+        settings = dict(targets=[self.session, *load_targets(self.path if self.path.exists() else None)],
+                        targets_path=self.path, log=lambda message: None)
+        settings.update(overrides)
+        return RunController(RunConfig(server="127.0.0.1", port=5300), synthetic_catalogue(), **settings)
+
+    def sources(self, controller: RunController) -> dict:
+        return {t["name"]: t["source"] for t in controller.targets_payload()["targets"]}
+
+    def test_a_target_added_on_the_page_runs_at_once_and_is_there_after_a_restart(self) -> None:
+        catalogue = synthetic_catalogue()
+        appliance = MockAppliance(
+            scenario="good", blocklist=catalogue.blocked_domains(), latency_ms=0.05, jitter_ms=0.0, port=0, quiet=True
+        )
+        appliance.start()
+        self.addCleanup(appliance.stop)
+        controller = RunController(
+            RunConfig(personas=20, target_qps=100.0, duration_s=1.0, timeout_s=0.4, seed=5), catalogue,
+            targets=[self.session, *BUILTIN_TARGETS], targets_path=self.path, log=lambda message: None,
+        )
+        added = controller.add_target({"name": "Lab filter", "server": appliance.host, "port": appliance.port})
+        self.assertTrue(added["ok"], added)
+        self.assertEqual(added["target"]["source"], "saved")
+        self.assertEqual(self.sources(controller)["Lab filter"], "saved")
+        self.assertEqual(controller.targets_payload()["saved_to"], str(self.path))
+
+        started = controller.start({"target": "Lab filter"})
+        self.assertTrue(started["ok"], started)
+        self.assertTrue(controller.wait(timeout=30))
+        run = controller.history_payload()["runs"][-1]
+        self.assertEqual(run["target"], "Lab filter")
+        self.assertGreater(run["sent"], 0)
+
+        after_restart = find_target("Lab filter", load_targets(self.path))
+        self.assertEqual((after_restart.server, after_restart.port), (appliance.host, appliance.port))
+
+    def test_removing_a_saved_target_brings_back_the_preset_it_replaced(self) -> None:
+        self.path.write_text(json.dumps({"targets": [
+            {"name": "Quad9", "server": "9.9.9.10", "kind": "public"},
+            {"name": "Office filter", "server": "10.0.0.53"},
+        ]}), encoding="utf-8")
+        controller = self.controller()
+        self.assertEqual(self.sources(controller)["Quad9"], "saved")
+        removed = controller.remove_target("quad9")
+        self.assertTrue(removed["ok"], removed)
+        self.assertIn("preset", removed["message"])
+        self.assertEqual(self.sources(controller)["Quad9"], "builtin")
+        self.assertEqual(find_target("Quad9", controller.targets).server, "9.9.9.9")
+        self.assertEqual([t.name for t in load_targets(self.path) if not t.builtin], ["Office filter"])
+
+    def test_presets_and_this_sessions_own_targets_stay(self) -> None:
+        controller = self.controller()
+        self.assertEqual(self.sources(controller)["Mock appliance"], "session")
+        self.assertEqual(self.sources(controller)["Quad9"], "builtin")
+        for name, reason in (("Quad9", "built-in"), ("Mock appliance", "how this session was started"),
+                             ("Nothing by this name", "no target")):
+            with self.subTest(name=name):
+                refused = controller.remove_target(name)
+                self.assertFalse(refused["ok"])
+                self.assertIn(reason, refused["message"])
+        self.assertFalse(self.path.exists(), "a refusal writes nothing")
+
+    def test_a_name_already_offered_is_refused(self) -> None:
+        controller = self.controller()
+        for name, reason in (("quad9", "built-in preset"), ("MOCK APPLIANCE", "already a target")):
+            with self.subTest(name=name):
+                refused = controller.add_target({"name": name, "server": "192.0.2.53"})
+                self.assertFalse(refused["ok"])
+                self.assertIn(reason, refused["message"])
+        self.assertFalse(self.path.exists())
+
+    def test_without_a_targets_file_nothing_is_saved(self) -> None:
+        controller = self.controller(targets_path=None)
+        self.assertEqual(controller.targets_payload()["saved_to"], "")
+        refused = controller.add_target({"name": "Lab filter", "server": "192.0.2.53"})
+        self.assertFalse(refused["ok"])
+
+    def test_the_target_routes_are_screened_like_every_write(self) -> None:
+        http_server, controller = serve(
+            RunConfig(server="127.0.0.1", port=9), synthetic_catalogue(), port=0, autostart=False,
+            log=lambda message: None, targets=[self.session, *BUILTIN_TARGETS], targets_path=self.path,
+        )
+        self.addCleanup(http_server.server_close)
+        self.addCleanup(http_server.shutdown)
+        port = http_server.server_address[1]
+
+        def post(path: str, body: str, headers: dict) -> tuple[int, dict]:
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                connection.request("POST", path, body=body, headers=headers)
+                response = connection.getresponse()
+                return response.status, json.loads(response.read() or b"{}")
+            finally:
+                connection.close()
+
+        entry = json.dumps({"name": "Lab filter", "server": "192.0.2.53"})
+        same_origin = {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"}
+        refused = (
+            ({"Content-Type": "application/json", "Origin": "http://evil.example"}, 403),
+            ({"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Content-Type": "text/plain"}, 415),
+            ({"Content-Type": "application/json", "Host": "evil.example"}, 421),
+        )
+        for headers, status in refused:
+            with self.subTest(headers=headers):
+                self.assertEqual(post("/api/targets/add", entry, headers)[0], status)
+        self.assertFalse(self.path.exists(), "a refused request writes nothing")
+
+        status, body = post("/api/targets/add", entry, same_origin)
+        self.assertEqual((status, body["ok"]), (200, True), body)
+        self.assertEqual(find_target("Lab filter", load_targets(self.path)).server, "192.0.2.53")
+        self.assertEqual(post("/api/targets/remove", json.dumps({"name": 5}), same_origin)[0], 400)
+        status, body = post("/api/targets/remove", json.dumps({"name": "Lab filter"}), same_origin)
+        self.assertEqual((status, body["ok"]), (200, True), body)
+        self.assertNotIn("Lab filter", [t.name for t in controller.targets])
 
 
 class TestRemoteDashboardGuard(unittest.TestCase):

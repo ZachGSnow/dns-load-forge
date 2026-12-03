@@ -197,12 +197,32 @@ export interface Target {
   ca_file?: string
   /** Where the traffic goes, as reports show it: "tls://dns.quad9.net:853 (9.9.9.9)". */
   endpoint?: string
+  /** builtin: a preset; saved: in the targets file, so the page may remove it;
+   *  session: from how the server was started (the mock, a bare --server). */
+  source?: "builtin" | "saved" | "session"
 }
 
 export interface TargetsPayload {
   targets?: Target[]
   active?: string
   server?: string
+  /** The targets file the Targets page saves to; empty when it cannot save. */
+  saved_to?: string
+}
+
+/** A target as the Targets page sends it (DASHBOARD_FIELDS in targets.py). */
+export interface NewTarget {
+  name: string
+  server?: string
+  url?: string
+  port?: number
+  transport?: "udp" | "tcp" | "tls"
+  tls_name?: string
+  kind: "appliance" | "public"
+  blocks: string[]
+  sinkhole_ips?: string[]
+  sinkhole_cidrs?: string[]
+  notes?: string
 }
 
 export interface HistoryRun {

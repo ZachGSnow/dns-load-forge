@@ -25,8 +25,8 @@ a filter "blocks threats" and would like to see it do it.
 * **Scoring that fits the target.** A family-safe resolver is not marked down for letting
   ads through, and a public resolver is not marked down for not knowing `corp.local`.
 * **A live dashboard** built with Tailwind CSS and shadcn/ui: verdict, live charts, findings
-  tables, side-by-side comparisons and domain lists you can refresh from the page, in light
-  or dark and five palettes.
+  tables, side-by-side comparisons, targets you add from the page and domain lists you can
+  refresh from it, in light or dark and five palettes.
 * **From the first check to the sign-off.** Deployment checks before the load (who answers,
   whether DNS can go around the filter), a capacity search for the highest rate it sustains,
   pass/fail assertions for CI, and a printable report at the end.
@@ -80,16 +80,16 @@ pip install .            # or: pip install -e .  while developing
 dnsloadforge --version
 ```
 
-**On Windows without Python**, download `DNS-Load-Forge-<version>-windows-x64.zip` from
-the [latest release](https://github.com/ZachGSnow/dns-load-forge/releases/latest), unzip it
+**On Windows without Python**, download `DNS-Load-Forge-<version>-windows-x64.zip` from the
+[latest release](https://github.com/ZachGSnow/dns-load-forge/releases/latest), unzip it
 somewhere you can write to, and double-click `dnsloadforge.exe`: the dashboard opens on the
 built-in mock, so everything can be tried safely, and the command line works as documented
-here (`.\dnsloadforge.exe --server 10.0.0.10`). The folder is portable: the domain lists and
-the run history are kept beside the executable. The build is not code-signed, so check it
-first: compare `Get-FileHash` with `SHA256SUMS` on the release, and `gh attestation verify
-<zip> --repo ZachGSnow/dns-load-forge` proves GitHub Actions built it from this source.
-SmartScreen may warn on first start; Smart App Control, where it is turned on, blocks
-unsigned programs outright, so use Python there.
+here (`.\dnsloadforge.exe --server 10.0.0.10`). The folder is portable: the domain lists,
+the run history and the targets you add on the dashboard are kept beside the executable. The
+build is not code-signed, so check it first: compare `Get-FileHash` with `SHA256SUMS` on the
+release, and `gh attestation verify <zip> --repo ZachGSnow/dns-load-forge` proves GitHub
+Actions built it from this source. SmartScreen may warn on first start; Smart App Control,
+where it is turned on, blocks unsigned programs outright, so use Python there.
 
 Fetched domain lists are cached in `lists/cache/` inside a checkout, or in
 `%LOCALAPPDATA%\dnsloadforge` / `~/.cache/dnsloadforge` for an installed copy. Set
@@ -139,9 +139,16 @@ to do, so each target carries its own scoring rules:
 
 A few well-known public filters are built in (`python -m dnsloadforge targets`). They
 describe each service's published behaviour at the time of writing, so check them against
-current documentation before you rely on a verdict. Add your own in `targets.json` (copy
-[`targets.example.json`](targets.example.json)); an entry with the same name replaces a
-preset.
+current documentation before you rely on a verdict.
+
+Add your own on the dashboard's **Targets** page: a name, the address or DoH URL, how it is
+reached, its kind, what it should block and its block page. The page saves it in
+`targets.json` in the folder the tool runs from (or in the file `--targets` names), so it is
+offered at every start, and removes it from there again. You can also write that file by
+hand from [`targets.example.json`](targets.example.json), which is the only way to set
+`ca_file`: which file on the machine to trust is not for a web page to choose. An entry
+with the same name as a preset replaces it. A well-known public resolver is held to the
+100 qps limit whatever `kind` its entry declares.
 
 ```bash
 python -m dnsloadforge --target "Quad9"                 # one named target
@@ -303,7 +310,7 @@ expected answers were checked against live resolvers on 2026-11-26.
 
 ## The dashboard
 
-Near-real-time, updated once a second over Server-Sent Events, with five pages:
+Near-real-time, updated once a second over Server-Sent Events, with six pages:
 
 * **Live run** - the run in progress.
   * **Verdict** - the headline answer, colour-coded, with the reason.
@@ -326,6 +333,10 @@ Near-real-time, updated once a second over Server-Sent Events, with five pages:
 * **Capacity** - the capacity search above: each step live, the answer, and p95 and loss
   charted by rate.
 * **Checks** - the deployment checks above, grouped, with the evidence behind each result.
+* **Targets** - your own targets, to add and remove, with this session's targets (the mock,
+  a bare `--server`) and the built-in presets beside them. **Add a target** beside the
+  target picker on the Live run page opens the same form and selects the new target for the
+  next run.
 * **Domain lists** - what mix was actually loaded, and a **Sources** table to refresh each
   list, refresh them all, or switch one off. List changes happen between runs only, because
   re-parsing a million-name list would otherwise distort the latency being measured. A
@@ -336,14 +347,17 @@ are Light, Dark and System plus the original five palettes (Midnight, Grove, Tid
 Dusk, Ink & Wheat), remembered per browser; text contrast is tested in every one. Open the
 page with `?demo=1` to see it with generated data and no backend.
 
-`GET /api/stats` returns the same snapshot as JSON, `GET /api/stream` is the SSE feed,
-and `POST /api/control` starts and stops runs (`{"action":"start","target":"Quad9"}`,
+`GET /api/stats` returns the same snapshot as JSON, `GET /api/stream` is the SSE feed, and
+`POST /api/control` starts and stops runs (`{"action":"start","target":"Quad9"}`,
 `{"action":"compare","targets":[...],"duration_s":60}`,
 `{"action":"capacity","target":"...","max_qps":20000}`, `{"action":"stop"}`). `GET
-/api/history` returns the finished runs (`POST /api/history/clear` forgets them), `GET /api/capacity` the
-capacity search, `GET /report` the printable report, `GET /metrics` Prometheus metrics, and `/api/sources` with `POST
-/api/sources/refresh` and `/api/sources/enabled` manage the domain lists. The per-query
-evidence is downloadable as CSV, JSONL or JSON.
+/api/history` returns the finished runs (`POST /api/history/clear` forgets them), `GET
+/api/capacity` the capacity search, `GET /report` the printable report, `GET /metrics`
+Prometheus metrics, and `/api/sources` with `POST /api/sources/refresh` and
+`/api/sources/enabled` manage the domain lists. `GET /api/targets` lists the targets, and
+`POST /api/targets/add` and `/api/targets/remove` save one in `targets.json` and take one
+out (`{"name":"Office filter","server":"10.0.0.53"}`). The per-query evidence is
+downloadable as CSV, JSONL or JSON.
 
 The dashboard can start load tests and has no login, so it only answers on `127.0.0.1`: it
 refuses cross-origin writes, non-JSON writes and DNS-rebinding requests, cannot be framed by

@@ -370,6 +370,44 @@ class TestCommandWiring(unittest.TestCase):
         self.assertFalse(mocks[0].running, "the mock stops when the dashboard does")
 
 
+    def test_the_dashboard_saves_targets_in_the_file_the_next_start_reads(self) -> None:
+        """The Targets page saves to the file `--targets` names, or to targets.json in
+        the folder the tool runs from: the file the next start loads."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        mine = pathlib.Path(folder.name) / "mine.json"
+        mine.write_text("[]", encoding="utf-8")
+        served: list[dict] = []
+        start_server = cli.serve
+
+        def tracked_server(*args, **kwargs):
+            served.append(kwargs)
+            server, controller = start_server(*args, **kwargs)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return server, controller
+
+        def stub_server(*args, **kwargs):
+            served.append(kwargs)
+            return mock.Mock(url="http://127.0.0.1:0/"), mock.Mock(running=False)
+
+        with mock.patch.object(cli, "_idle_until_interrupted", lambda: None):
+            with mock.patch.object(cli, "serve", tracked_server):
+                code, output = self._run(
+                    ["run", "--mock", "--duration", "1", "--qps", "50", "--personas", "10", "--timeout", "0.5",
+                     "--dashboard-port", "0", "--no-history", "--quiet", "--targets", str(mine)]
+                )
+                self.assertEqual(code, 0, output)
+            with mock.patch.object(cli, "serve", stub_server):
+                for extra in (["--targets", str(mine)], []):
+                    code, output = self._run(
+                        ["serve", "--server", "192.0.2.10", "--qps", "10", "--no-history", "--quiet", *extra]
+                    )
+                    self.assertEqual(code, 0, output)
+        self.assertEqual([kwargs["targets_path"] for kwargs in served],
+                         [mine.resolve(), mine.resolve(), (pathlib.Path.cwd() / "targets.json").resolve()])
+
+
 class TestHelpers(unittest.TestCase):
     def test_resolve_threads(self) -> None:
         self.assertEqual(cli.resolve_threads("1"), 1)
