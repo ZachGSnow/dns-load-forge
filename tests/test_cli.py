@@ -322,6 +322,40 @@ class TestCommandWiring(unittest.TestCase):
         self.assertIsNone(cli._setup_mock(args, self.catalogue, config))
         self.assertEqual(config.port, 53)
 
+    def test_the_mock_answers_for_as_long_as_the_dashboard_is_up(self) -> None:
+        """Regression: `run --mock` stopped the mock as soon as its run ended, while
+        the dashboard stayed up and still offered it, so a second run, a capacity
+        search or the checks started from the page met a silent target: 100% loss."""
+        mocks: list = []
+        servers: list = []
+        start_mock, start_server = cli._start_mock, cli.serve
+
+        def tracked_mock(*args, **kwargs):
+            mocks.append(start_mock(*args, **kwargs))
+            return mocks[-1]
+
+        def tracked_server(*args, **kwargs):
+            server, controller = start_server(*args, **kwargs)
+            servers.append(server)
+            return server, controller
+
+        answering: list[bool] = []
+        args = parse(
+            ["run", "--mock", "--duration", "1", "--qps", "50", "--personas", "10", "--timeout", "0.5",
+             "--dashboard-port", "0", "--no-history", "--quiet"]
+        )
+        buffer = io.StringIO()
+        with mock.patch.object(cli, "_start_mock", tracked_mock), mock.patch.object(cli, "serve", tracked_server):
+            # Ctrl-C ends the wait at once; what matters is whether the mock answered during it.
+            with mock.patch.object(cli, "_idle_until_interrupted", lambda: answering.append(mocks[0].running)):
+                with contextlib.redirect_stdout(buffer):
+                    cli.cmd_run(args)
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(answering, [True], buffer.getvalue())
+        self.assertFalse(mocks[0].running, "the mock stops when the dashboard does")
+
 
 class TestHelpers(unittest.TestCase):
     def test_resolve_threads(self) -> None:

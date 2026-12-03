@@ -1268,19 +1268,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("COMPARISON (same seed and traffic for every target)")
         print(format_comparison(controller.history))
 
-    if mock is not None:
-        if not getattr(args, "json", False):
-            print(f"  mock appliance counters: {mock.stats}")
-        mock.stop()
+    if mock is not None and not getattr(args, "json", False):
+        print(f"  mock appliance counters: {mock.stats}")
 
     print()
     print(f"  dashboard still serving the final results at {server.url} -- press Ctrl-C to exit")
+    try:
+        _idle_until_interrupted()
+        if controller.running:
+            controller.stop()
+    finally:
+        # The page can still start another run, a capacity search or the checks, and
+        # offers the mock for each, so the mock answers for as long as the page is up.
+        if mock is not None:
+            mock.stop()
+    return 1 if summary.get("error") or failed else 0
+
+
+def _idle_until_interrupted() -> None:
+    """Keep the process, and the dashboard with it, up until Ctrl-C."""
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
         pass
-    return 1 if summary.get("error") or failed else 0
 
 
 def _run_headless(
@@ -1996,12 +2007,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             webbrowser.open(server.url)
         except Exception:
             pass
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        if controller.running:
-            controller.stop()
+    _idle_until_interrupted()
+    if controller.running:
+        controller.stop()
     return 0
 
 
