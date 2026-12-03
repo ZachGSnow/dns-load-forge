@@ -826,7 +826,7 @@ class StatsAggregator:
         if completed < MIN_VERDICT_SAMPLE:
             return {
                 "status": "unknown",
-                "note": f"Only {completed} queries completed; {MIN_VERDICT_SAMPLE} are needed before any conclusion is trustworthy.",
+                "note": f"Only {completed:,} queries completed; {MIN_VERDICT_SAMPLE:,} are needed before any conclusion is trustworthy.",
             }
 
         answered = rcodes.get("NOERROR", 0) + rcodes.get("NXDOMAIN", 0)
@@ -852,7 +852,7 @@ class StatsAggregator:
             return {
                 "status": "degraded",
                 "note": (
-                    f"The resolver answered none of {completed} queries "
+                    f"The resolver answered none of {completed:,} queries "
                     f"({loss_pct:.1f}% loss). Check the target address and that the "
                     f"appliance is listening before drawing any conclusion."
                     + caveat
@@ -885,8 +885,8 @@ class StatsAggregator:
             return {
                 "status": "passthrough",
                 "note": (
-                    f"Not filtering. {block_sent} queries went to domains that should be blocked and only "
-                    f"{block_blocked} ({100.0 * block_ratio:.0f}%) were blocked; {fn} resolved to real "
+                    f"Not filtering. {block_sent:,} queries went to domains that should be blocked and only "
+                    f"{block_blocked:,} ({100.0 * block_ratio:.0f}%) were blocked; {fn:,} resolved to real "
                     f"addresses. The resolver is answering, so the traffic is reaching it -- the policy "
                     f"simply is not being applied."
                     + caveat
@@ -898,7 +898,7 @@ class StatsAggregator:
                 "status": "degraded",
                 "note": (
                     f"Answering but failing under load: {loss_pct:.1f}% never answered, "
-                    f"{servfail_pct:.1f}% SERVFAIL, p95 {self._p95_locked():.0f}ms. "
+                    f"{servfail_pct:.1f}% SERVFAIL, p95 {self._p95_locked():.0f} ms. "
                     f"This is a capacity or upstream problem, not a policy one."
                     + caveat
                 ),
@@ -908,8 +908,8 @@ class StatsAggregator:
             return {
                 "status": "degraded",
                 "note": (
-                    f"Blocking legitimate traffic. {fp} queries for allow-listed domains were "
-                    f"refused, NXDOMAINed or dropped, affecting {len(self._fp)} distinct "
+                    f"Blocking legitimate traffic. {fp:,} queries for allow-listed domains were "
+                    f"refused, NXDOMAINed or dropped, affecting {len(self._fp):,} distinct "
                     f"name/client pairs. See the false-positive table -- this is what users report as outages."
                     + caveat
                 ),
@@ -919,8 +919,8 @@ class StatsAggregator:
             return {
                 "status": "degraded",
                 "note": (
-                    f"Leaking known-bad traffic. {fn} queries to block-listed domains resolved to real "
-                    f"addresses across {len(self._fn)} names. The filter is active but its lists are incomplete."
+                    f"Leaking known-bad traffic. {fn:,} queries to block-listed domains resolved to real "
+                    f"addresses across {len(self._fn):,} names. The filter is active but its lists are incomplete."
                     + caveat
                 ),
             }
@@ -932,8 +932,8 @@ class StatsAggregator:
                 "status": "baseline",
                 "note": (
                     f"No categories are expected to be blocked for this target, so this run measures "
-                    f"resolver behaviour only: {allowed} queries resolved, {loss_pct:.1f}% loss "
-                    f"(p95 {self._p95_locked():.0f}ms)."
+                    f"resolver behaviour only: {allowed:,} queries resolved, {loss_pct:.1f}% loss "
+                    f"(p95 {self._p95_locked():.0f} ms)."
                     + caveat
                 ),
             }
@@ -947,8 +947,8 @@ class StatsAggregator:
                 "note": (
                     f"Filtering was not tested: no queries went to block-listed domains, so there was "
                     f"nothing to block. The block lists are probably empty; fetch them while online "
-                    f"(`{invocation()} lists --refresh`). {allowed} legitimate queries resolved "
-                    f"with {loss_pct:.1f}% loss (p95 {self._p95_locked():.0f}ms)."
+                    f"(`{invocation()} lists --refresh`). {allowed:,} legitimate queries resolved "
+                    f"with {loss_pct:.1f}% loss (p95 {self._p95_locked():.0f} ms)."
                     + caveat
                 ),
             }
@@ -956,9 +956,9 @@ class StatsAggregator:
         return {
             "status": "filtering",
             "note": (
-                f"Filtering correctly. {blocked} block-listed queries were refused and {allowed} legitimate "
+                f"Filtering correctly. {blocked:,} block-listed queries were refused and {allowed:,} legitimate "
                 f"queries resolved, with no false positives and {loss_pct:.1f}% loss "
-                f"(p95 {self._p95_locked():.0f}ms)."
+                f"(p95 {self._p95_locked():.0f} ms)."
                 + caveat
             ),
         }
