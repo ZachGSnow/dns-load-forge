@@ -168,6 +168,23 @@ class TestReport(unittest.TestCase):
         config = RunConfig(server="9.9.9.9", port=443, transport="https", tls_name="dns.quad9.net")
         self.assertIn("<dt>Transport</dt><dd>DoH over HTTP/2</dd>", render_report(snapshot, config))
 
+    def test_a_run_that_answered_nothing_shows_no_latency(self) -> None:
+        """Regression: the report gave a target that answered nothing a latency of 0 ms,
+        which reads as a fast one."""
+        latency = dict(self.snapshot["latency_ms"], samples=0, window_samples=0)
+        categories = [dict(row, samples=0) for row in self.snapshot["by_category"]]
+        silent = summary("Silent", 1.0, latency_ms={"p50": 0.0, "p95": 0.0, "samples": 0})
+        history = [silent, summary("Other", 2.0)]  # a comparison needs two runs
+        snapshot = dict(self.snapshot, latency_ms=latency, by_category=categories)
+        page = render_report(snapshot, self.config, history=history)
+        for name in ("p50", "p95", "p99"):
+            with self.subTest(figure=name):
+                self.assertIn(f"<span>{name} latency</span><b>-</b>", page)
+        by_category = page.split("<h2>By category", 1)[1].split("</section>", 1)[0]
+        self.assertNotIn(" ms", by_category, "no category has a latency either")
+        row = page.split("Silent", 1)[1].split("</tr>", 1)[0]
+        self.assertNotIn(" ms", row, "nor has the run in the comparison")
+
     def test_an_empty_session_still_renders(self) -> None:
         page = render_report(StatsAggregator().snapshot(), RunConfig())
         self.assertIn("No run", page)

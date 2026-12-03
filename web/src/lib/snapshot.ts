@@ -19,6 +19,8 @@ export interface CategoryView {
   timeout: number
   nxdomain: number
   p95: number
+  /** Answers behind p95, or null where the payload does not say. */
+  samples: number | null
   passRate: number | null
 }
 
@@ -44,6 +46,7 @@ export function categoryRows(snapshot: Snapshot | null): CategoryView[] {
       timeout: num(row?.timeout),
       nxdomain: num(row?.nxdomain),
       p95: num(row?.p95),
+      samples: typeof row?.samples === "number" ? row.samples : null,
       passRate:
         typeof row?.pass_rate === "number" && Number.isFinite(row.pass_rate)
           ? row.pass_rate

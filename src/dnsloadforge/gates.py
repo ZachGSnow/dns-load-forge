@@ -40,7 +40,13 @@ def _percent(value: object) -> float | None:
 
 
 def _latency(key: str) -> Callable[[dict], object]:
-    return lambda summary: (summary.get("latency_ms") or {}).get(key)
+    def read(summary: dict) -> object:
+        latency = summary.get("latency_ms") or {}
+        if latency.get("samples") == 0:
+            return None  # nothing answered: a p95 of 0 would pass any limit
+        return latency.get(key)
+
+    return read
 
 
 #: What can be asserted: name -> (what it is, unit, how to read it from a run summary).

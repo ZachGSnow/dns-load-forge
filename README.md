@@ -172,9 +172,9 @@ python -m dnsloadforge --target "Quad9" --target "Cloudflare Security" --qps 100
 
 ```
 COMPARISON (same seed and traffic for every target)
-  target    verdict    blocked  leaked  false block  p50   p95   timeouts  sent
-  Filter A  FILTERING  97.1%    9       0.0%         19ms  41ms  0.2%      12,012
-  Filter B  DEGRADED   81.4%    52      1.9%         11ms  28ms  0.1%      12,010
+  target    verdict    blocked  leaked  false block  p50   p95   loss  sent
+  Filter A  FILTERING  97.1%    9       0.0%         19ms  41ms  0.2%  12,012
+  Filter B  DEGRADED   81.4%    52      1.9%         11ms  28ms  0.1%  12,010
 ```
 
 *(the layout is real; these numbers and names are placeholders. Your results depend on your
@@ -404,15 +404,16 @@ python -m dnsloadforge --server 10.0.0.10 --qps 2000 --duration 300 --no-dashboa
 | `block_rate`, `false_block_rate` | % of block-listed queries blocked; % of allow-listed queries wrongly blocked |
 | `leaked`, `false_positives`, `timeouts` | counts |
 | `loss`, `servfail`, `dropped` | % of queries sent that timed out or failed; % of answers that were SERVFAIL; % of intended queries never sent |
-| `p50`, `p95`, `p99` | latency over the run, in ms |
+| `p50`, `p95`, `p99` | latency of the answers over the run, in ms, no more than the slowest answer |
 | `achieved_qps` | the rate actually sent |
 | `verdict` | `filtering`, `baseline`, `degraded`, `passthrough` or `unknown` (with `==` or `!=`) |
 
 An expression is checked as the arguments are read, so a typo fails before any traffic is
-sent; a value the run did not measure (a block rate for a target that blocks nothing) fails
-rather than passing by default. `--junit PATH` writes JUnit XML, one test suite per target,
-for any CI system; with no `--assert` it checks that the verdict is `filtering` or
-`baseline`. With `--json` the assertion table goes to stderr, so stdout stays valid JSON.
+sent; a value the run did not measure (a block rate for a target that blocks nothing, a
+latency for one that answered nothing) fails rather than passing by default.
+`--junit PATH` writes JUnit XML, one test suite per target, for any CI system; with no
+`--assert` it checks that the verdict is `filtering` or `baseline`. With `--json` the
+assertion table goes to stderr, so stdout stays valid JSON.
 
 **Metrics.** `GET /metrics` on the dashboard serves the run in progress in Prometheus'
 text format: queries, answers, timeouts and drops, outcomes, response codes, how blocks
@@ -663,9 +664,10 @@ does the obvious thing.
   bottleneck, and the verdict note says so rather than letting you blame the
   appliance.
 * **Percentiles come from histograms.** Latency is bucketed (fine-grained below
-  100 ms), and a percentile is reported as the *upper bound* of its bucket, so values
-  are a slight over-estimate rather than a flattering one. Per-domain latency uses a
-  coarser 8-bucket histogram to keep memory bounded.
+  100 ms), and a percentile is reported as the *upper bound* of its bucket, capped at
+  the slowest answer, so values are a slight over-estimate rather than a flattering
+  one. Per-domain latency uses a coarser 8-bucket histogram to keep memory bounded.
+  Only answers have a latency: where nothing was answered, it shows as `-`, not 0 ms.
 * **Domain lists are a snapshot.** Threat feeds churn daily; the cache is deliberately
   trusted for 7 days so two runs stay comparable. Refresh before a formal validation.
 * **Presets are not a certification.** The built-in targets encode each service's

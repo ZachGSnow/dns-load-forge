@@ -26,6 +26,12 @@ export function fmtMs(value: unknown): string {
   return fmtInt(n)
 }
 
+/** A latency, or "-" where nothing was answered (`samples` is 0): 0 ms there
+ *  would read as a fast target.  Without a count, the figure is shown. */
+export function fmtLatency(value: unknown, samples: unknown): string {
+  return samples === 0 ? "-" : fmtMs(value)
+}
+
 /** A value that is already a percentage (5.0 means 5%). */
 export function fmtPct(value: unknown, digits = 1): string {
   return `${num(value).toFixed(digits)}%`

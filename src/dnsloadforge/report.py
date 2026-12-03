@@ -136,6 +136,12 @@ def _ms(value: object) -> str:
     return f"{number:g} ms"
 
 
+def _latency(latency: dict, key: str) -> str:
+    """A latency figure, or "-" for a run that answered nothing: 0 ms there would read
+    as a fast target."""
+    return "-" if latency.get("samples") == 0 else _ms(latency.get(key))
+
+
 def _when(epoch: object) -> str:
     try:
         return datetime.fromtimestamp(float(epoch)).strftime("%Y-%m-%d %H:%M")
@@ -184,9 +190,9 @@ def _figures(summary: dict, snapshot: dict) -> str:
         ("Wrongly blocked", _ratio(summary.get("false_block_rate"))),
         ("Leaked block-listed names", _int(summary.get("leaked"))),
         ("Loss", _pct(summary.get("error_pct"))),
-        ("p50 latency", _ms(latency.get("p50"))),
-        ("p95 latency", _ms(latency.get("p95"))),
-        ("p99 latency", _ms(latency.get("p99"))),
+        ("p50 latency", _latency(latency, "p50")),
+        ("p95 latency", _latency(latency, "p95")),
+        ("p99 latency", _latency(latency, "p99")),
         ("Queries sent", _int(totals.get("sent"))),
     ]
     return '<div class="figures">' + "".join(
@@ -243,7 +249,7 @@ def _categories(snapshot: dict) -> str:
                 f'<span class="bad">{_int(row.get("fp"))}</span>' if row.get("fp") else "0",
                 f'<span class="bad">{_int(row.get("fn"))}</span>' if row.get("fn") else "0",
                 _int(row.get("timeout")),
-                _ms(row.get("p95")),
+                _latency(row, "p95"),
                 _ratio(pass_rate) if pass_rate is not None else "-",
             ]
         )
@@ -312,8 +318,8 @@ def _comparison(history: list[dict]) -> str:
                 _ratio(run.get("block_rate")),
                 _int(run.get("leaked")),
                 _ratio(run.get("false_block_rate")),
-                _ms(latency.get("p50")),
-                _ms(latency.get("p95")),
+                _latency(latency, "p50"),
+                _latency(latency, "p95"),
                 _pct(run.get("error_pct")),
                 _int(run.get("sent")),
                 _e(_when(run.get("finished_at"))),

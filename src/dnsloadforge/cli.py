@@ -688,6 +688,12 @@ def _human_bytes(value: float) -> str:
     return f"{value:,.1f} PB"
 
 
+def _latency(latency: dict, key: str, samples: object) -> str:
+    """One latency figure, or "-" where nothing was answered: 0 ms there would read
+    as a fast target."""
+    return "-" if samples == 0 else f"{latency.get(key, 0):.1f}ms"
+
+
 # ---------------------------------------------------------------------------
 # preflight
 # ---------------------------------------------------------------------------
@@ -903,8 +909,9 @@ def print_summary(summary: dict, *, as_json: bool = False) -> None:
     print(f"  bytes           sent {_human_bytes(totals.get('bytes_sent', 0))}"
           f"  received {_human_bytes(totals.get('bytes_received', 0))}")
     print(f"  clients         {totals.get('unique_clients', 0):,}   domains touched {totals.get('unique_domains', 0):,}")
-    print(f"  latency         p50 {latency.get('p50', 0):.1f}ms  p95 {latency.get('p95', 0):.1f}ms"
-          f"  p99 {latency.get('p99', 0):.1f}ms  max {latency.get('max', 0):.1f}ms")
+    window = latency.get("window_samples")  # p50, p95 and p99 are the last 60 s; max, the run
+    print(f"  latency         p50 {_latency(latency, 'p50', window)}  p95 {_latency(latency, 'p95', window)}"
+          f"  p99 {_latency(latency, 'p99', window)}  max {_latency(latency, 'max', latency.get('samples'))}")
     if summary.get("malformed"):
         print(f"  malformed       {summary['malformed']:,} unparseable responses")
     pool = snapshot.get("connections")
@@ -942,7 +949,7 @@ def print_summary(summary: dict, *, as_json: bool = False) -> None:
                 f"{row['allowed']:,}",
                 f"{row['fp']:,}",
                 f"{row['fn']:,}",
-                f"{row['p95']:.0f}ms",
+                "-" if row.get("samples") == 0 else f"{row['p95']:.0f}ms",
                 f"{100.0 * row['pass_rate']:.1f}%",
             )
         )

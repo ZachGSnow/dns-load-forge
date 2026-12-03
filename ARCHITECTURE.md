@@ -147,8 +147,11 @@ At 10,000 qps a 60-second run is 600,000 queries; storing every latency to sort 
 would cost hundreds of megabytes for a number nobody reads past the millisecond. Each
 latency goes into one of 19 buckets (fine-grained below 100 ms, where filtered-DNS
 latency actually lives) and a percentile is reported as the **upper** bound of its
-bucket - a mild over-estimate rather than a flattering one. Per-domain latency uses a
-coarser 8-bucket histogram because it has to exist for tens of thousands of domains at
+bucket - a mild over-estimate rather than a flattering one - but never above the slowest
+answer seen, which the coarse buckets in the tail could otherwise pass (a p99 of 2,000 ms
+beside a slowest answer of 1,555 ms). Only answers count: a timeout, or a query that
+failed without an answer, has no latency to add. Per-domain latency uses a coarser
+8-bucket histogram because it has to exist for tens of thousands of domains at
 once, capped at 100,000 tracked domains. An infinite overflow bucket is reported as the
 boundary below it, never as `Infinity`, because `Infinity` is not valid JSON and would
 blank the entire dashboard payload.

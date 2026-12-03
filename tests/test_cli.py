@@ -461,6 +461,37 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(cli._human_bytes(2048), "2.0 KB")
         self.assertEqual(cli._human_bytes(5 * 1024**2), "5.0 MB")
 
+    def test_a_run_that_answered_nothing_shows_no_latency(self) -> None:
+        """Regression: a target that answered nothing showed "p95 0.0ms" in the summary,
+        "0ms" for each category and "0ms" in the comparison, which read as a fast one."""
+
+        def line_with(text: str, snapshot: dict) -> str:
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                cli.print_summary({"snapshot": snapshot})
+            return next(line for line in printed.getvalue().splitlines() if text in line)
+
+        def summary_line(latency: dict) -> str:
+            return line_with("latency", {"latency_ms": latency}).split(None, 1)[1]
+
+        nothing = {"p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0, "samples": 0, "window_samples": 0}
+        self.assertEqual(summary_line(nothing), "p50 -  p95 -  p99 -  max -")
+        category = {"label": "Allow - popular", "expect": "allow", "sent": 30, "blocked": 0, "allowed": 0, "fp": 0,
+                    "fn": 0, "p95": 0.0, "samples": 0, "pass_rate": 0.0}
+        row = line_with("Allow - popular", {"latency_ms": nothing, "by_category": [category]})
+        self.assertEqual(row.split()[-2:], ["-", "0.0%"])
+        # Answers earlier in the run, but none in the last 60 s that p50, p95 and p99 cover.
+        earlier = dict(nothing, max=120.0, samples=40)
+        self.assertEqual(summary_line(earlier), "p50 -  p95 -  p99 -  max 120.0ms")
+        answered = dict(earlier, p50=20.0, p95=75.0, p99=100.0, window_samples=40)
+        self.assertEqual(summary_line(answered), "p50 20.0ms  p95 75.0ms  p99 100.0ms  max 120.0ms")
+
+        silent = {"target": "Silent", "verdict": "degraded", "block_rate": None, "leaked": 0, "false_block_rate": None,
+                  "latency_ms": {"p50": 0.0, "p95": 0.0, "samples": 0}, "error_pct": 100.0, "sent": 1045}
+        header, _, row = cli.format_comparison([silent]).splitlines()
+        self.assertEqual(header.split()[-4:], ["p50", "p95", "loss", "sent"])
+        self.assertEqual(row.split()[-4:], ["-", "-", "100.0%", "1,045"])
+
     def test_bench_honours_the_requested_stage_length(self) -> None:
         """A four-stage bench at the requested length, on a tiny catalogue, with the
         real mock appliance -- no network beyond loopback."""

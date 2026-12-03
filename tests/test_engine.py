@@ -689,6 +689,44 @@ class TestEngineMechanics(EndToEndCase):
         self.assertTrue(all(closed), "a UDP transport was still closing when the run returned")
         self.assertEqual([str(w.message) for w in caught if "unclosed" in str(w.message)], [])
 
+    def test_a_query_that_could_not_be_sent_counts_toward_the_loss(self) -> None:
+        """Regression: a query whose send failed was counted as an error but not as
+        sent, so the loss, failures over queries sent, ran past 100%.  A DoH run whose
+        server sent every connection away reported "answered none of 1,038 queries
+        (34600.0% loss)"."""
+        import asyncio
+        from unittest import mock
+
+        from dnsloadforge import engine as engine_module
+
+        class Unplugged:
+            """A socket whose every send fails, as when the network adapter goes."""
+
+            def __init__(self, transport) -> None:
+                self.transport = transport
+
+            def __getattr__(self, name: str):
+                return getattr(self.transport, name)
+
+            def sendto(self, data: bytes, addr=None) -> None:
+                raise OSError(10065, "A socket operation was attempted to an unreachable host")
+
+        made = engine_module._QueryProtocol.connection_made
+
+        def connection_made(protocol, transport) -> None:
+            made(protocol, Unplugged(transport))
+
+        stats = StatsAggregator()
+        config = RunConfig(server="127.0.0.1", port=9, personas=50, target_qps=400.0, duration_s=1.0, timeout_s=0.3)
+        engine = DnsLoadEngine(config, self.catalogue, stats=stats, model=block_heavy(self.catalogue))
+        with mock.patch.object(engine_module._QueryProtocol, "connection_made", connection_made):
+            result = asyncio.run(engine.run())
+        snapshot = stats.snapshot()
+        self.assertGreater(result.errors, 200)
+        self.assertEqual((result.sent, snapshot["totals"]["sent"]), (result.errors, result.errors))
+        self.assertEqual(snapshot["rates"]["error_pct"], 100.0)
+        self.assertIn("(100.0% loss)", snapshot["verdict"]["note"])
+
     def test_a_connection_reset_while_closing_is_not_printed_over_the_run(self) -> None:
         """Regression: a DoH run against Quad9 on Windows ended with "Exception in
         callback _ProactorBasePipeTransport._call_connection_lost(None)" and a
