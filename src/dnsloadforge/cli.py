@@ -41,7 +41,7 @@ from .mockappliance import SCENARIOS, MockAppliance
 from .profiles import ROLES
 from .report import render_report
 from .server import DEFAULT_HOST, DEFAULT_PORT, COMPARE_COOLDOWN_S, _is_loopback, serve
-from .spec import CATEGORY_EXPECTED, DEFAULT_PORTS, TRANSPORT_LABELS, TRANSPORTS, Category, RunConfig
+from .spec import CATEGORY_EXPECTED, DEFAULT_PORTS, TRANSPORT_LABELS, TRANSPORTS, Category, RunConfig, invocation
 from .stats import StatsAggregator
 from .targets import (
     BLOCK_CATEGORIES,
@@ -109,6 +109,27 @@ BENCH_STAGE_SECONDS = 5.0
 # ---------------------------------------------------------------------------
 
 
+#: What ``--help`` ends with: the arguments of each example, and what it does.
+_EXAMPLES = (
+    ("lists --refresh", "fetch the domain lists"),
+    ("--mock", "rehearse end to end, no appliance"),
+    ("--server 10.0.0.10 --qps 10000 --duration 900", ""),
+    ("--server 10.0.0.10 --mode pool --source-ips 10.1.50.10-10.1.50.250", ""),
+    ("bench", "measure what this box can generate"),
+    ("doctor", "check readiness before you travel"),
+)
+
+
+def _examples() -> str:
+    """The examples, written with the command this copy is run by: the Windows
+    executable has no ``python -m``."""
+    command = invocation()
+    lines = ["examples:"]
+    for arguments, purpose in _EXAMPLES:
+        lines.append(f"  {command} {arguments:<28} {purpose}" if purpose else f"  {command} {arguments}")
+    return "\n".join(lines) + "\n"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dnsloadforge",
@@ -119,18 +140,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Targets are whatever resolver you point it at -- the appliance under test\n"
             "in production use, or the built-in mock appliance (--mock) for rehearsal.\n"
             "All statistics are sender-side, so no capture driver or privileges are\n"
-            "needed; use scripts/Get-DnsLoadForgeCapture.ps1 for independent wire-side\n"
-            "verification."
+            "needed; for independent wire-side verification, use\n"
+            "scripts/Get-DnsLoadForgeCapture.ps1 from the source repository."
         ),
-        epilog=(
-            "examples:\n"
-            "  python -m dnsloadforge lists --refresh              fetch the domain lists\n"
-            "  python -m dnsloadforge --mock                       rehearse end to end, no appliance\n"
-            "  python -m dnsloadforge --server 10.0.0.10 --qps 10000 --duration 900\n"
-            "  python -m dnsloadforge --server 10.0.0.10 --mode pool --source-ips 10.1.50.10-10.1.50.250\n"
-            "  python -m dnsloadforge bench                        measure what this box can generate\n"
-            "  python -m dnsloadforge doctor                       check readiness before you travel\n"
-        ),
+        epilog=_examples(),
     )
     parser.add_argument("--version", action="version", version=f"DNS Load Forge {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -774,7 +787,7 @@ def preflight(
     total = catalogue.total()
     if total == 0:
         problems.append(
-            "the domain catalogue is empty. Run `python -m dnsloadforge lists --refresh` while online, "
+            f"the domain catalogue is empty. Run `{invocation()} lists --refresh` while online, "
             "or pass --mock which needs no lists beyond the built-in curated set."
         )
     elif not any(catalogue.has(c.value) for c in Category if CATEGORY_EXPECTED.get(c.value) != "unknown"):
@@ -1043,7 +1056,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         add(
             "domain lists",
             "warn",
-            "only the built-in curated lists are present -- run `lists --refresh` while online for a realistic mix",
+            f"only the built-in curated lists are present -- run `{invocation()} lists --refresh` while online "
+            "for a realistic mix",
         )
 
     if args.source_ips_file:

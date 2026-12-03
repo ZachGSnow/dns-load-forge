@@ -44,6 +44,7 @@ from .spec import (
     RECORD_FIELDS,
     Category,
     Outcome,
+    invocation,
 )
 
 __all__ = [
@@ -946,7 +947,7 @@ class StatsAggregator:
                 "note": (
                     f"Filtering was not tested: no queries went to block-listed domains, so there was "
                     f"nothing to block. The block lists are probably empty; fetch them while online "
-                    f"(`python -m dnsloadforge lists --refresh`). {allowed} legitimate queries resolved "
+                    f"(`{invocation()} lists --refresh`). {allowed} legitimate queries resolved "
                     f"with {loss_pct:.1f}% loss (p95 {self._p95_locked():.0f}ms)."
                     + caveat
                 ),

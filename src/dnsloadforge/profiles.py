@@ -35,7 +35,7 @@ import random
 from dataclasses import dataclass, field
 from typing import Iterable, Sequence
 
-from .spec import CATEGORY_EXPECTED, Category
+from .spec import CATEGORY_EXPECTED, Category, invocation
 
 __all__ = [
     "Role",
@@ -663,7 +663,7 @@ class PersonaModel:
                 return category
         raise ValueError(
             "the catalogue has no domains in any traffic category; run "
-            "`python -m dnsloadforge.domainlist --refresh` while online, or pass "
+            f"`{invocation()} lists --refresh` while online, or pass "
             "--domain-source github-lite"
         )
 
