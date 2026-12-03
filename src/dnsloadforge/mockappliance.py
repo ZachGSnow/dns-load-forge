@@ -144,6 +144,10 @@ _RCODE_SERVFAIL = 2
 _RCODE_NXDOMAIN = 3
 _RCODE_REFUSED = 5
 
+#: Draws port numbers for MockAppliance._bind: its own generator, so a seeded
+#: ``random`` elsewhere is not disturbed, and is not repeated either.
+_PORT_NUMBERS = random.Random()
+
 #: Reserved TLDs from RFC 2606 / RFC 6761.  A real resolver must answer NXDOMAIN
 #: for these, so they are a deterministic hook the load engine can use when it
 #: wants guaranteed non-existent names for its NXDOMAIN probes.
@@ -442,24 +446,32 @@ class MockAppliance:
         way round failed on a Windows CI runner: Windows reserves ranges of TCP
         ports (Hyper-V and WinNAT do), UDP kept drawing numbers TCP may not bind,
         and twenty tries in a row came up empty.  TCP's own pick skips the
-        reserved ranges, and a UDP port is seldom taken."""
+        reserved ranges.
+
+        Windows hands out numbers in order, though, so when UDP refused TCP's pick,
+        TCP's next picks were its neighbours, and a stretch of numbers reserved or
+        taken for UDP refused twenty in a row as well.  After a first refusal the
+        number is drawn at random from the dynamic range, away from any stretch."""
         host, port = self.config.host, self.config.port
         if not self.config.tcp:
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp.bind((host, port))
             return udp, None
-        for _attempt in range(20):
+        for attempt in range(50):
+            number = port if port or not attempt else _PORT_NUMBERS.randint(49152, 65535)
             tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             if sys.platform != "win32":
                 # Lets a restarted mock rebind while old connections sit in
                 # TIME_WAIT.  Not on Windows, where it lets two sockets share a port.
                 tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                tcp.bind((host, port))
+                tcp.bind((host, number))
                 tcp.listen(128)
             except OSError:
                 tcp.close()
-                raise
+                if number == port:
+                    raise  # the port asked for, or TCP's own pick: nothing else to try
+                continue  # a number TCP may not have
             udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 udp.bind((host, tcp.getsockname()[1]))
