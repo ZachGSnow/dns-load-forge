@@ -150,6 +150,8 @@ hand from [`targets.example.json`](targets.example.json), which is the only way 
 with the same name as a preset replaces it. A well-known public resolver is held to the
 100 qps limit whatever `kind` its entry declares.
 
+![The Targets page: four saved targets (an office filter with a block page, a branch office over DNS over TLS, the same filter over DNS over HTTPS and an unfiltered baseline), the mock appliance this session started over UDP, TCP and DoH, and the built-in public filters with their notes](docs/targets.png)
+
 ```bash
 python -m dnsloadforge --target "Quad9"                 # one named target
 python -m dnsloadforge --server 10.0.0.10               # a bare address: scored as an appliance
@@ -231,7 +233,7 @@ faster machine) rather than reporting its own limit as the target's. The Capacit
 the dashboard runs the same search, shows each step live, and charts p95 and loss by rate.
 The public-resolver guard applies to the highest rate a search may reach.
 
-![The Capacity page after a search against the built-in mock appliance: it sustains 3,800 qps and breaks at 4,200 qps on p95 latency, with p95 and loss charted by rate and every step listed with its result](docs/capacity.png)
+![The Capacity page after a search against the built-in mock appliance: it sustains 4,200 qps and breaks at 4,600 qps on p95 latency, with p95 and loss charted by rate and every step listed with its result](docs/capacity.png)
 *A search against the built-in mock appliance, whose limit is the machine it runs on.*
 
 ## Encrypted DNS and TCP
@@ -448,7 +450,7 @@ Here is the first case, produced with `--mock --mock-overblock`: the mock applia
 wrongly blocks the enterprise list, the verdict turns `DEGRADED`, false-positive bars
 appear under the traffic chart, and the table names every broken domain.
 
-![A DEGRADED verdict: 8,485 false blocks, false-positive bars under the traffic chart, the results by category, how the target signalled its blocks, and a false-positive table listing blocked enterprise domains such as webex.com and ocsp.digicert.com](docs/false-positives.png)
+![A DEGRADED verdict: 14,834 false blocks, false-positive bars under the traffic chart, the latency card, the results by category, how the target signalled its blocks, and a false-positive table listing blocked enterprise domains such as ocsp.digicert.com and ocsp.apple.com](docs/false-positives.png)
 
 ## How a block is recognised
 
@@ -599,7 +601,7 @@ full 10,000 qps soak.
 python -m unittest discover -s tests -t tests -v
 ```
 
-429 tests, no network access required. The ones that matter most are the seven
+532 tests, no network access required. The ones that matter most are the seven
 end-to-end verdict scenarios in `tests/test_engine.py`, which drive real UDP at a real
 mock appliance and assert that an honest filter is reported as `filtering` **while** a
 passthrough, overblocking and lossy filter each produce a different, correct verdict.
