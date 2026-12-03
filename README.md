@@ -265,11 +265,11 @@ DNS is filtered the same way and what it costs in latency.
 Connections are opened before the first query, so no handshake is counted as latency, and
 the dashboard shows the pool: the HTTP version DoH speaks, connections opened and lost,
 queries re-sent, and any dropped because every connection was busy. TCP and DoT pipeline
-queries and match answers by ID. DoH over HTTP/2 multiplexes: a few connections carry
-every query, each on a stream of its own. Over HTTP/1.1 it sends one request at a time on
-each keep-alive connection, and opens more to keep up. A query left waiting when a server closes
-its connection, or that the server turned away unprocessed, is sent once more on another,
-as a resolver library would.
+queries and match answers by ID. DoH over HTTP/2 multiplexes: a few connections carry every
+query, each on a stream of its own. Over HTTP/1.1 it sends one request at a time on each
+keep-alive connection, and opens more to keep up. A query left waiting when a server closes
+its connection, or that the server turned away unprocessed, is sent once more on another, as
+a resolver library would.
 
 * **HTTP/2 when the server offers it.** The TLS handshake decides, as it does for a
   browser, so a run measures what browsers get. `--http-version 1.1` tests the older path
