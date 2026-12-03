@@ -432,6 +432,37 @@ class TestVerdict(unittest.TestCase):
         self.assertIn("`.\\dnsloadforge.exe lists --refresh`", verdict["note"])
         self.assertNotIn("python -m", verdict["note"])
 
+    def test_counts_are_grouped_and_milliseconds_spaced_as_on_the_rest_of_the_page(self) -> None:
+        """Regression: the note is the headline on the dashboard and the command
+        line, and it read "Filtering correctly. 11533 block-listed queries were
+        refused and 315560 legitimate queries resolved ... (p95 30ms)" beside cards
+        that say 11,533 and 30 ms."""
+        block = (Category.BLOCK_ADS.value, "NXDOMAIN", Outcome.BLOCKED.value)
+        allow = (Category.ALLOW_POPULAR.value, "NOERROR", Outcome.ALLOWED.value)
+        leak = (Category.BLOCK_MALWARE.value, "NOERROR", Outcome.FALSE_NEGATIVE.value)
+        false_block = (Category.ENTERPRISE.value, "REFUSED", Outcome.FALSE_POSITIVE.value)
+        timeout = (Category.ALLOW_POPULAR.value, RCODE_TIMEOUT, Outcome.TIMEOUT.value)
+        plans = {
+            "filtering": [block] * 1200 + [allow] * 1500,
+            "passthrough": [leak] * 1200 + [allow] * 1500,
+            "blocking legitimate traffic": [block] * 1200 + [false_block] * 1100 + [allow] * 1500,
+            "leaking": [block] * 9000 + [leak] * 1100 + [allow] * 1500,
+            "failing under load": [block] * 1000 + [allow] * 1000 + [timeout] * 1000,
+            "nothing answered": [timeout] * 1500,
+            "filtering not tested": [allow] * 1500,
+        }
+        notes = {}
+        for name, plan in plans.items():
+            with self.subTest(name):
+                notes[name] = note = self._run(plan)["note"]
+                self.assertNotRegex(note, r"\d{4}", "a count of 1,000 or more without a separator")
+                self.assertNotRegex(note, r"\dms\b", "milliseconds without a space")
+        self.assertIn("1,200 block-listed queries were refused and 1,500 legitimate", notes["filtering"])
+        self.assertRegex(notes["filtering"], r"\(p95 \d+ ms\)\.$")
+        self.assertIn("1,100 queries for allow-listed domains", notes["blocking legitimate traffic"])
+        self.assertIn("1,100 queries to block-listed domains", notes["leaking"])
+        self.assertIn("answered none of 1,500 queries", notes["nothing answered"])
+
 
 class TestRates(AggregatorCase):
     """Per-second rates must come from seconds that have finished."""
