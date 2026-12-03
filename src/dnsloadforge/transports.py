@@ -737,10 +737,14 @@ class _Channel(QueryIds):
         """Open the pool before the first query.  Raises :class:`TransportError`,
         with the reason, when not one connection can be made."""
         results = await asyncio.gather(*(self._open_one() for _ in range(self.size)), return_exceptions=True)
-        if not self.connections:
+        if not self._started(results):
             error = next((r for r in results if isinstance(r, BaseException)), None)
             raise TransportError(describe_error(self.endpoint, error), retry=False)
         self._spawn(self._maintain())
+
+    def _started(self, results: list) -> bool:
+        """Whether the run can start, given what each opening came to."""
+        return bool(self.connections)
 
     async def _open_one(self) -> None:
         loop = asyncio.get_running_loop()
@@ -781,8 +785,8 @@ class _Channel(QueryIds):
         return len(self.connections)
 
     async def _reopen(self) -> None:
-        if self._closing or self._usable() + self._connecting >= self.size:
-            return
+        if self._closing or self._usable() + self._connecting >= self.size or time.monotonic() < self._retry_at:
+            return  # enough are open, or waiting after a failure: the maintainer tries again
         try:
             await self._open_one()
         except asyncio.CancelledError:
@@ -1139,6 +1143,11 @@ class HttpChannel(_Channel):
                 connection.transport.abort()
 
 
+def _retrieve(future: asyncio.Future) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
 class _Http2Connection(asyncio.Protocol):
     """One HTTP/2 connection, carrying many DoH requests at once, one per stream."""
 
@@ -1156,11 +1165,18 @@ class _Http2Connection(asyncio.Protocol):
         )
         #: Settled when the server's SETTINGS arrive, or the connection ends first.
         self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
-        #: Each open stream's query ID.
+        # An opening cancelled as the run ends leaves nobody waiting on it; take
+        # its error here, or asyncio prints "Future exception was never retrieved".
+        self.ready.add_done_callback(_retrieve)
+        #: Each open stream's query ID; streams given up on are not here.
         self.streams: dict[int, int] = {}
         self.opened = False
+        #: How this connection ended has been weighed (Http2Channel._sent_away).
+        self.weighed = False
         #: Takes no new queries (GOAWAY, or stream IDs used up); closes when empty.
         self.draining = False
+        #: We said GOAWAY and are closing it (goodbye()).
+        self.leaving = False
         self.paused = False
         self.problem = ""
         #: When this connection last made progress while streams were open.
@@ -1215,13 +1231,14 @@ class _Http2Connection(asyncio.Protocol):
         self.flush()
         return stream_id
 
-    def cancel(self, stream_id: int) -> None:
+    def abandon(self, stream_id: int) -> None:
+        """Stop waiting on a stream, without a reset (``ClientConnection.abandon``)."""
         self.streams.pop(stream_id, None)
-        self.h2.cancel(stream_id)
-        self.flush()
+        self.h2.abandon(stream_id)
 
     def goodbye(self) -> None:
         """GOAWAY, then close once it is written."""
+        self.leaving = True
         self.h2.close()
         self.flush()
         if self.transport is not None:
@@ -1245,6 +1262,10 @@ class _Http2Connection(asyncio.Protocol):
                     exc or TransportError(self.problem or "the server closed the connection before HTTP/2 began")
                 )
             return
+        if self.leaving and not self.streams:
+            # Closed by us with nothing left on it: a reset or an abort on the way
+            # out (Windows reports one when the server has closed first) cost nothing.
+            exc = None
         self.channel._lost(self, exc)
 
 
@@ -1254,9 +1275,13 @@ class Http2Channel(_Channel):
 
     A stream the server refused (REFUSED_STREAM), or that a GOAWAY says it never
     read, is sent again once on another connection; when none has room it waits
-    for the one being opened.  A query the engine timed out has its stream
-    cancelled, which frees the slot, and a connection that runs out of stream IDs
-    is replaced.
+    for the one being opened.  A query the engine timed out is given up without a
+    reset (see ``ClientConnection.abandon``): its stream stays open until the
+    server ends it, and a connection with half its streams given up on is
+    replaced (a quarter, when a pool that cannot grow runs out of room), as is
+    one that runs out of stream IDs.  A connection the server sends away before
+    it has answered anything makes the next one wait, longer each time, rather
+    than open one handshake after another.
     """
 
     PROTOCOL = "HTTP/2"
@@ -1273,6 +1298,8 @@ class Http2Channel(_Channel):
         self._where: dict[int, tuple[_Http2Connection, int, bytes]] = {}
         #: Re-sends waiting for a connection with room: (query ID, packet).
         self._waiting: deque[tuple[int, bytes]] = deque()
+        #: Connections turned away in a row (see _sent_away).
+        self._turned_away = 0
 
     def _new_connection(self) -> asyncio.Protocol:
         return _Http2Connection(self)
@@ -1284,6 +1311,12 @@ class Http2Channel(_Channel):
             if protocol.transport is not None:
                 protocol.transport.abort()
             raise
+
+    def _started(self, results: list) -> bool:
+        # A server that sends each connection away as soon as it opens spoke
+        # HTTP/2 all the same.  The run starts, the pool reopens with a growing
+        # wait (see _sent_away), and each query fails with the reason.
+        return bool(self.connections) or not all(isinstance(result, BaseException) for result in results)
 
     def _usable(self) -> int:
         return sum(1 for connection in self.connections if not connection.draining)
@@ -1306,6 +1339,17 @@ class Http2Channel(_Channel):
             self.size += 1
             if self._connecting < 4:
                 self._spawn(self._reopen())
+            return
+        # The pool cannot grow (--connections fixes it).  Streams given up on
+        # hold slots a replacement would have free, so replace the connection
+        # with the most of them, once they are a quarter of its limit.
+        connection = max(
+            (connection for connection in self.connections if not connection.draining),
+            key=lambda connection: len(connection.h2.abandoned),
+            default=None,
+        )
+        if connection is not None and 4 * len(connection.h2.abandoned) >= max(1, connection.h2.stream_limit):
+            self._retire(connection)
 
     def _roomiest(self) -> _Http2Connection | None:
         best, most = None, 0
@@ -1317,8 +1361,11 @@ class Http2Channel(_Channel):
 
     def sendto(self, packet: bytes) -> None:
         qid = (packet[0] << 8) | packet[1]
+        # An ID reused after its query timed out: forget the old query's stream,
+        # and any re-send of it still waiting, before the new query goes or waits.
+        # Otherwise the old query's late answer would be taken for the new one's.
+        self._give_up(qid)
         if self._waiting:
-            # An ID reused after its query timed out while it waited.
             self._waiting = deque(item for item in self._waiting if item[0] != qid)
         connection = self._roomiest()
         if connection is None:
@@ -1329,9 +1376,6 @@ class Http2Channel(_Channel):
         self._send_on(connection, qid, packet)
 
     def _send_on(self, connection: _Http2Connection, qid: int, packet: bytes) -> None:
-        previous = self._where.pop(qid, None)
-        if previous is not None:  # an ID reused after its query timed out
-            previous[0].cancel(previous[1])
         if not connection.streams:
             connection.waiting_since = time.monotonic()
         stream_id = connection.request(packet)
@@ -1340,16 +1384,53 @@ class Http2Channel(_Channel):
         if connection.h2.exhausted:
             self._retire(connection)
 
+    def _give_up(self, qid: int) -> None:
+        """Stop waiting on ``qid``'s stream: its query timed out, or its ID is in
+        use again.  The stream is not reset.  A connection with half its stream
+        limit given up on is replaced, and one already going away closes once
+        nothing it carries is wanted."""
+        entry = self._where.pop(qid, None)
+        if entry is None:
+            return
+        connection = entry[0]
+        connection.abandon(entry[1])
+        if connection.draining:
+            if not connection.streams and not connection.h2.closed:
+                connection.goodbye()
+        elif 2 * len(connection.h2.abandoned) >= max(1, connection.h2.stream_limit):
+            self._retire(connection)
+
     def _retire(self, connection: _Http2Connection) -> None:
         """No new queries on ``connection``; it closes once its answers are in,
         and a new one takes its place."""
         if connection.draining:
             return
         connection.draining = True
+        connection.weighed = True  # a GOAWAY is weighed before this; our own retiring says nothing of the server
         if not connection.streams:
             connection.goodbye()
         if not self._closing:
             self._spawn(self._reopen())
+
+    def _sent_away(self, connection: _Http2Connection) -> None:
+        """Weigh how the server ended ``connection`` (a GOAWAY, or a close).  One
+        that ended before it answered anything was turned away: a server at its
+        connection limit, shedding load or restarting does that to each new
+        connection.  The next one waits, 0.2 s and then longer each time, up to
+        2 s, until one answers."""
+        if connection.weighed or self._closing:
+            return
+        connection.weighed = True
+        if connection.h2.responses:
+            return
+        self.last_error = connection.problem or "the server sent a new connection away before it answered anything"
+        self._turned_away += 1
+        wait = min(2.0, 0.1 * 2 ** min(self._turned_away, 5))
+        self._retry_at = max(self._retry_at, time.monotonic() + wait)
+
+    def _lost(self, connection, exc: BaseException | None) -> None:
+        self._sent_away(connection)
+        super()._lost(connection, exc)
 
     def _resend(self, packet: bytes) -> bool:
         if self._closing:
@@ -1387,6 +1468,7 @@ class Http2Channel(_Channel):
         elif isinstance(event, http2.GoAway):
             if event.code != http2.NO_ERROR:
                 connection.problem = f"the server ended a connection with GOAWAY ({http2.error_name(event.code)})"
+            self._sent_away(connection)
             self._retire(connection)
 
     def _settled(self, connection: _Http2Connection) -> None:
@@ -1408,6 +1490,7 @@ class Http2Channel(_Channel):
         return qid, entry[2]
 
     def _answered(self, connection: _Http2Connection, event: http2.Response) -> None:
+        self._turned_away = 0  # the server takes connections
         taken = self._take(connection, event.stream_id)
         if taken is None:
             return
@@ -1451,11 +1534,9 @@ class Http2Channel(_Channel):
         return stranded
 
     def _tend(self, now: float) -> None:
-        # Cancel the streams of queries the engine has timed out: the server can
-        # stop working on them, and the slots are free again.
+        # Give up the streams of queries the engine has timed out.
         for qid in [qid for qid in self._where if qid not in self.pending]:
-            connection, stream_id, _packet = self._where.pop(qid)
-            connection.cancel(stream_id)
+            self._give_up(qid)
         if self._waiting:
             self._waiting = deque(item for item in self._waiting if item[0] in self.pending)
         # A connection that stopped answering keeps swallowing its share of the

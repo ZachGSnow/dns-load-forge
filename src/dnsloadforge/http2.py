@@ -421,7 +421,8 @@ def _encode_string(text: str) -> bytes:
 def encode_headers(headers: Iterable[tuple[str, str]]) -> bytes:
     """A header block: a field in the static table by its index, any other as a
     literal that is never added to the dynamic table, so the encoder keeps no
-    state and the peer's table size does not matter.  No Huffman coding."""
+    state.  No Huffman coding.  (A peer that makes its table smaller must still
+    be told; the connection does that, see ``_Connection._send_headers``.)"""
     out = bytearray()
     for name, value in headers:
         index = _STATIC_INDEX.get((name, value))
@@ -650,6 +651,11 @@ class _Connection:
         self.recv_window = DEFAULT_WINDOW
         self._unacked = 0
         self.max_streams = max_streams
+        #: The dynamic table size the peer's decoder last heard of from our
+        #: encoder: RFC 7541's 4,096 until we say otherwise.
+        self._table_size = 4096
+        #: A dynamic table size update is owed at the start of our next header block.
+        self._resize = False
         #: The peer's SETTINGS arrived: the connection is speaking HTTP/2.
         self.ready = False
         #: A GOAWAY arrived: no new streams.
@@ -677,6 +683,11 @@ class _Connection:
             self.recv_window = self.connection_window
 
     def _send_headers(self, stream_id: int, block: bytes, end_stream: bool) -> None:
+        if self._resize:
+            # The peer made its table smaller (see _apply_settings): say so first,
+            # with a dynamic table size update to 0.
+            block = b"\x20" + block
+            self._resize = False
         limit = self.remote_max_frame
         first, rest = block[:limit], block[limit:]
         flags = (END_STREAM if end_stream else 0) | (0 if rest else END_HEADERS)
@@ -736,7 +747,11 @@ class _Connection:
         self._forget(stream.id)
         self._frame(RST_STREAM, 0, stream.id, struct.pack("!L", code))
         if self.client:
-            events.append(StreamEnded(stream.id, code, reason, False))
+            self._tell(StreamEnded(stream.id, code, reason, False), events)
+
+    def _tell(self, event, events: list) -> None:
+        """Report how a stream ended."""
+        events.append(event)
 
     def _goaway(self, last_stream_id: int, code: int, message: str = "") -> None:
         self._frame(GOAWAY, 0, 0, struct.pack("!LL", last_stream_id, code) + message.encode("ascii", "replace")[:200])
@@ -919,9 +934,17 @@ class _Connection:
                 if not DEFAULT_FRAME_SIZE <= value <= LARGEST_FRAME_SIZE:
                     raise H2Error("SETTINGS_MAX_FRAME_SIZE out of range")
                 self.remote_max_frame = value
-            # HEADER_TABLE_SIZE: the encoder never adds to the dynamic table, so
-            # any size will do.  MAX_HEADER_LIST_SIZE is advice, and these header
-            # lists are small.  Unknown settings are ignored.
+            elif key == HEADER_TABLE_SIZE:
+                # The encoder adds nothing to the dynamic table, but a peer that
+                # makes the table smaller must still hear the new size at the start
+                # of our next header block (RFC 7541 section 4.2), and nghttp2 ends
+                # the connection with COMPRESSION_ERROR when it does not.  Zero
+                # suits any size, and after it nothing more needs saying.
+                if value < self._table_size:
+                    self._table_size = 0
+                    self._resize = True
+            # MAX_HEADER_LIST_SIZE is advice, and these header lists are small.
+            # Unknown settings are ignored.
 
     def _on_window_update(self, stream_id: int, increment: int, events: list) -> None:
         if not stream_id:
@@ -964,8 +987,9 @@ class ClientConnection(_Connection):
     """The client end: DoH POSTs out, responses in.
 
     ``initiate()``, then ``request(body)`` for each query (returns its stream
-    ID; check ``capacity`` first), and feed every read to ``receive()``.  After
-    each call, write ``data_to_send()`` to the socket.
+    ID; check ``capacity`` first), ``abandon(stream_id)`` for one that timed
+    out, and feed every read to ``receive()``.  After each call, write
+    ``data_to_send()`` to the socket.
     """
 
     client = True
@@ -983,6 +1007,10 @@ class ClientConnection(_Connection):
     ) -> None:
         super().__init__(connection_window=connection_window, stream_window=stream_window, max_streams=max_streams)
         self.next_stream_id = 1
+        #: Streams given up on (abandon()): open until the server ends them.
+        self.abandoned: set[int] = set()
+        #: Responses received in full, late ones to abandoned streams included.
+        self.responses = 0
         fixed = [
             (":method", "POST"),
             (":scheme", scheme),
@@ -1011,15 +1039,19 @@ class ClientConnection(_Connection):
         return self.next_stream_id > MAX_STREAM_ID
 
     @property
+    def stream_limit(self) -> int:
+        """How many streams may be open at once: the server's limit, or ours."""
+        if self.remote_max_streams is None:
+            return self.max_streams
+        return min(self.max_streams, self.remote_max_streams)
+
+    @property
     def capacity(self) -> int:
         """How many more requests can go out now."""
         if self.closed or self.going_away or not self.ready:
             return 0
-        limit = self.max_streams
-        if self.remote_max_streams is not None:
-            limit = min(limit, self.remote_max_streams)
         ids_left = (MAX_STREAM_ID - self.next_stream_id) // 2 + 1 if not self.exhausted else 0
-        return max(0, min(limit - len(self.streams), ids_left))
+        return max(0, min(self.stream_limit - len(self.streams), ids_left))
 
     def request(self, body: bytes) -> int:
         """Send a DoH POST of ``body`` on a new stream; returns the stream ID."""
@@ -1036,10 +1068,19 @@ class ClientConnection(_Connection):
             stream.ended_local = True
         return stream_id
 
-    def cancel(self, stream_id: int) -> None:
-        """Give up on a request (it timed out): RST_STREAM CANCEL."""
-        if self._forget(stream_id) is not None and not self.closed:
-            self._frame(RST_STREAM, 0, stream_id, struct.pack("!L", CANCEL))
+    def abandon(self, stream_id: int) -> None:
+        """Stop waiting for a request (it timed out), without resetting its stream.
+
+        HTTP/2 servers count resets.  nghttp2 -- under Apache, Node, nghttpx and
+        the DoH servers in Unbound and Knot Resolver -- allows a burst of 1,000
+        and then 33 a second before it ends the connection with GOAWAY, its
+        defence against rapid reset (CVE-2023-44487).  An overloaded filter times
+        out far more queries than that, and a reset for each would have the
+        server cut the connections, which would be blamed on the filter.  So the
+        stream stays open, keeping its place against the server's stream limit,
+        until the server ends it, and how it ends is not reported."""
+        if stream_id in self.streams:
+            self.abandoned.add(stream_id)
 
     def close(self, code: int = NO_ERROR) -> None:
         """Say goodbye with GOAWAY; nothing more is sent or read."""
@@ -1110,12 +1151,19 @@ class ClientConnection(_Connection):
         else:
             self._give_stream_window(stream, size)
 
+    def _tell(self, event, events: list) -> None:
+        if event.stream_id in self.abandoned:
+            self.abandoned.discard(event.stream_id)  # nobody is waiting for it
+        else:
+            events.append(event)
+
     def _complete(self, stream: _Stream, events: list) -> None:
         self._forget(stream.id)
+        self.responses += 1
         if not stream.ended_local:
             # Answered before the whole request was sent: stop sending it.
             self._frame(RST_STREAM, 0, stream.id, struct.pack("!L", CANCEL))
-        events.append(Response(stream.id, stream.status, stream.headers or {}, bytes(stream.body)))
+        self._tell(Response(stream.id, stream.status, stream.headers or {}, bytes(stream.body)), events)
 
     def _on_reset(self, stream_id: int, code: int, events: list) -> None:
         stream = self._forget(stream_id)
@@ -1124,17 +1172,18 @@ class ClientConnection(_Connection):
                 raise H2Error(f"RST_STREAM on stream {stream_id}, which was never opened")
             return
         if code == REFUSED_STREAM:
-            events.append(StreamEnded(stream_id, code, "the server refused the stream (REFUSED_STREAM)", True))
+            self._tell(StreamEnded(stream_id, code, "the server refused the stream (REFUSED_STREAM)", True), events)
         else:
-            events.append(StreamEnded(stream_id, code, f"the server reset the stream ({error_name(code)})", False))
+            self._tell(StreamEnded(stream_id, code, f"the server reset the stream ({error_name(code)})", False), events)
 
     def _on_goaway(self, last_stream_id: int, code: int, debug: bytes, events: list) -> None:
         for stream_id in sorted(s for s in self.streams if s > last_stream_id):
             self._forget(stream_id)
-            events.append(
+            self._tell(
                 StreamEnded(
                     stream_id, code, "the server closed the connection before reading the request (GOAWAY)", True
-                )
+                ),
+                events,
             )
         super()._on_goaway(last_stream_id, code, debug, events)
 
@@ -1149,8 +1198,11 @@ class ServerConnection(_Connection):
 
     client = False
 
-    def __init__(self, *, max_streams: int = 100) -> None:
+    def __init__(self, *, max_streams: int = 100, max_body: int = MAX_BODY) -> None:
         super().__init__(connection_window=DEFAULT_WINDOW, stream_window=DEFAULT_WINDOW, max_streams=max_streams)
+        #: The longest request body kept: a stream that sends more is reset as
+        #: soon as it does, rather than held until it ends.
+        self.max_body = max_body
         self._preface = False
         #: The highest stream the client has opened.
         self.last_stream_id = 0
@@ -1227,7 +1279,7 @@ class ServerConnection(_Connection):
         if not self._take_stream_window(stream, size, events):
             return
         stream.body += data
-        if len(stream.body) > MAX_BODY:
+        if len(stream.body) > self.max_body:
             self._reset(stream, CANCEL, "", events)
             return
         if flags & END_STREAM:

@@ -925,6 +925,10 @@ class _DohHandler(BaseHTTPRequestHandler):
     timeout = 30
     #: SETTINGS_MAX_CONCURRENT_STREAMS on an HTTP/2 connection.
     http2_streams = 100
+    #: The longest request body read: the longest DNS message.
+    max_body = 65535
+    #: An HTTP/2 write that cannot finish in this long ends the connection.
+    http2_write_timeout = 1.0
 
     server: "_DohServer"
 
@@ -952,64 +956,94 @@ class _DohHandler(BaseHTTPRequestHandler):
     def _serve_http2(self) -> None:
         """h2c with prior knowledge (RFC 9113 section 3.3).  Requests are read
         here; each answer is sent when it is ready, from the reply pool when
-        there is latency to simulate, so a slow answer holds up no other."""
+        there is latency to simulate, so a slow answer holds up no other.
+
+        Reads wait in select(), so stop() is noticed.  The connection closes once
+        it has been idle for ``timeout``: nothing received and no answer owed,
+        so a request whose body never comes does not hold it open."""
         appliance = self.server.appliance
         sock = self.connection
-        sock.settimeout(None)  # writes block; reads wait in select() so stop() is noticed
-        connection = http2.ServerConnection(max_streams=self.http2_streams)
-        lock = threading.Lock()  # the connection and the socket's writes
+        sock.settimeout(self.http2_write_timeout)  # for the writes: see _http2_write
+        self._h2 = http2.ServerConnection(max_streams=self.http2_streams, max_body=self.max_body)
+        #: Guards the connection, the socket's writes and _owed.
+        self._h2_lock = threading.Lock()
+        #: Requests read in full and not yet answered.
+        self._owed = 0
         with appliance._lock:
             appliance._tcp_clients.add(sock)
         try:
-            with lock:
-                connection.initiate()
-                sock.sendall(connection.data_to_send())
-            quiet_since = time.monotonic()
+            with self._h2_lock:
+                self._h2.initiate()
+                if not self._http2_write():
+                    return
+            heard_at = time.monotonic()
             while not appliance._stop.is_set():
                 readable, _, _ = select.select([sock], [], [], 0.25)
                 if not readable:
-                    if not connection.streams and time.monotonic() - quiet_since > self.timeout:
+                    with self._h2_lock:
+                        owed = self._owed
+                    if not owed and time.monotonic() - heard_at > self.timeout:
                         break
                     continue
                 data = sock.recv(65536)
                 if not data:
                     break
-                quiet_since = time.monotonic()
-                with lock:
+                heard_at = time.monotonic()
+                with self._h2_lock:
                     try:
-                        events = connection.receive(data)
+                        events = self._h2.receive(data)
                     except http2.H2Error:
                         appliance._bump(malformed=1)
-                        sock.sendall(connection.data_to_send())  # the GOAWAY
+                        self._http2_write()  # the GOAWAY
                         break
-                    sock.sendall(connection.data_to_send())
-                for event in events:
-                    if isinstance(event, http2.Request):
-                        self._http2_request(connection, lock, event)
+                    if not self._http2_write():
+                        break
+                    requests = [event for event in events if isinstance(event, http2.Request)]
+                    self._owed += len(requests)
+                for request in requests:
+                    self._http2_request(request)
         except (OSError, ValueError):
             pass  # the client went away, or stop() cut the socket
         finally:
             with appliance._lock:
                 appliance._tcp_clients.discard(sock)
 
-    def _http2_request(self, connection: http2.ServerConnection, lock: threading.Lock, request) -> None:
-        appliance = self.server.appliance
-        sock = self.connection
+    def _http2_write(self) -> bool:
+        """Send what the connection has for the socket; call with the lock held.
 
-        def respond(status: int, body: bytes, kind: str) -> None:
-            with lock:
+        False when the client has gone, or has not taken the bytes within
+        ``http2_write_timeout``.  Some of them may have been written, so nothing
+        more can be sent, and the connection is closed.  Waiting instead would
+        hold the lock, every reply thread with an answer for this client would
+        wait on it, and the whole mock, UDP included, would stop answering."""
+        data = self._h2.data_to_send()
+        if not data:
+            return True
+        try:
+            self.connection.sendall(data)
+        except OSError:
+            self._h2.close()  # nothing more is sent on it
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)  # and the reader stops
+            except OSError:
+                pass
+            return False
+        return True
+
+    def _http2_request(self, request) -> None:
+        appliance = self.server.appliance
+
+        def respond(status: int, body: bytes, kind: str) -> bool:
+            """True once the answer is on its way to the client."""
+            with self._h2_lock:
+                self._owed -= 1
                 headers = [("content-type", kind), ("content-length", str(len(body)))]
-                if connection.respond(request.stream_id, status, headers, body):
-                    try:
-                        sock.sendall(connection.data_to_send())
-                    except OSError:
-                        pass
+                return self._h2.respond(request.stream_id, status, headers, body) and self._http2_write()
 
         def finish(packet: bytes | None) -> None:
             if packet is None:
                 respond(503, b"dropped by the mock appliance", "text/plain")
-            else:
-                respond(200, packet, "application/dns-message")
+            elif respond(200, packet, "application/dns-message"):
                 appliance._bump(answered=1)
 
         fields = request.headers

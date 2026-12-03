@@ -251,10 +251,20 @@ connections drops queries the way the in-flight budget does instead of queueing 
   events, so the asyncio pool, the one-shot probe and the mock share one implementation.
   Push is switched off in SETTINGS; a stream the server did not process (REFUSED_STREAM,
   or above a GOAWAY's last stream ID) is sent once more on another connection, as RFC 9113
-  allows; a query the engine has timed out cancels its stream; and a connection that runs
-  out of stream IDs or says GOAWAY finishes what it carries and is replaced. HPACK is
-  tested against every example in RFC 7541 and against HEADERS frames recorded from Quad9
-  and Google.
+  allows; and a connection that runs out of stream IDs or says GOAWAY finishes what it
+  carries and is replaced. HPACK is tested against every example in RFC 7541 and against
+  HEADERS frames recorded from Quad9 and Google.
+* **A query that timed out is given up, not reset.** HTTP/2 servers count resets:
+  nghttp2, under Apache, Node, nghttpx and the DoH servers in Unbound and Knot Resolver,
+  ends a connection whose client resets more than a burst of 1,000 streams and then 33 a
+  second (its defence against rapid reset, CVE-2023-44487). An overloaded filter times
+  out more queries than that, so a reset for each would have the server cut the pool's
+  connections, and the cuts would be blamed on the filter. The stream stays open until
+  the server ends it, and a connection with half its stream limit given up on is retired
+  and replaced; a quarter is enough when a pool fixed by `--connections` runs out of
+  room. A connection the server sends away before answering anything makes the next one
+  wait, from 0.2 s doubling to 2 s, so a server at its connection limit is not hammered
+  with handshakes.
 * **The mock has no certificate.** The standard library cannot make one, and a key in the
   repository would be a key in the repository, so the mock speaks TCP (on its UDP port,
   as a real server does) and DoH over plain HTTP: HTTP/1.1, or HTTP/2 with prior knowledge

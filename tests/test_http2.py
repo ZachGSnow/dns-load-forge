@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import pathlib
@@ -28,13 +29,14 @@ import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from dnsloadforge import cli, http2  # noqa: E402
 from dnsloadforge import packets as pk  # noqa: E402
-from dnsloadforge.engine import DnsLoadEngine  # noqa: E402
-from dnsloadforge.mockappliance import MockAppliance  # noqa: E402
+from dnsloadforge.engine import DnsLoadEngine, _ignore_connection_resets  # noqa: E402
+from dnsloadforge.mockappliance import MockAppliance, _DohHandler  # noqa: E402
 from dnsloadforge.spec import RunConfig  # noqa: E402
 from dnsloadforge.stats import StatsAggregator  # noqa: E402
 from dnsloadforge.transports import (  # noqa: E402
@@ -60,7 +62,7 @@ FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 DATA, HEADERS, RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION = 0, 1, 3, 4, 5, 6, 7, 8, 9
 END_STREAM, ACK, END_HEADERS, PADDED, PRIORITY_FLAG = 0x1, 0x1, 0x4, 0x8, 0x20
-REFUSED_STREAM, INTERNAL_ERROR = 0x7, 0x2
+REFUSED_STREAM, INTERNAL_ERROR, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM = 0x7, 0x2, 0x8, 0x9, 0xB
 
 # RFC 7541 appendix C.3 to C.6: name, the encoded block, the header list it
 # decodes to, the dynamic table after it (newest first), and the table's size.
@@ -298,6 +300,22 @@ def read_exact(sock: socket.socket, count: int) -> bytes:
     return bytes(data)
 
 
+def read_frame(sock: socket.socket) -> tuple[int, int, int, bytes]:
+    """The next frame off ``sock``: type, flags, stream ID and payload."""
+    head = read_exact(sock, 9)
+    payload = read_exact(sock, int.from_bytes(head[:3], "big"))
+    return head[3], head[4], int.from_bytes(head[5:9], "big") & 0x7FFFFFFF, payload
+
+
+async def until(condition, *, what: str, timeout: float = 5.0) -> None:
+    """Wait for ``condition()`` to hold, letting the loop run meanwhile."""
+    stop = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > stop:
+            raise AssertionError(f"waited {timeout:g}s for {what}")
+        await asyncio.sleep(0.01)
+
+
 def read_responses(sock: socket.socket, count: int) -> dict[int, tuple[dict, bytes]]:
     """Frames off ``sock`` until ``count`` streams have ended: each stream's
     header fields and body."""
@@ -346,6 +364,13 @@ def ready_client(**kwargs) -> http2.ClientConnection:
     client.receive(settings_frame(max_streams=100))
     client.data_to_send()
     return client
+
+
+#: A DoH POST's header block, for requests written by hand.
+POST = http2.encode_headers(
+    [(":method", "POST"), (":scheme", "http"), (":authority", "mock"), (":path", "/dns-query"),
+     ("content-type", "application/dns-message")]
+)
 
 
 def frames_in(data: bytes) -> list[tuple[int, int, int, bytes]]:
@@ -645,17 +670,50 @@ class TestClientConnection(unittest.TestCase):
                 client._unacked = 0
         self.assertEqual(caught.exception.code, http2.FLOW_CONTROL_ERROR)
 
-    def test_a_stream_given_up_on_keeps_the_table_in_step(self) -> None:
+    def test_a_request_given_up_on_is_left_open_not_reset(self) -> None:
+        # nghttp2 (under Apache, Node, nghttpx and the DoH servers in Unbound and Knot
+        # Resolver) ends a connection whose client resets more than 1,000 streams, then
+        # 33 a second: its defence against rapid reset.  An overloaded filter times out
+        # more queries than that.
         client = ready_client()
-        client.request(b"a")
-        client.request(b"b")
-        client.cancel(1)
-        self.assertEqual([f[:3] for f in frames_in(client.data_to_send()) if f[0] == RST_STREAM], [(RST_STREAM, 0, 1)])
+        for body in (b"a", b"b", b"c", b"d"):
+            client.request(body)  # streams 1, 3, 5 and 7
+        client.data_to_send()
+        for stream_id in (1, 5, 7):
+            client.abandon(stream_id)
+        self.assertEqual(client.data_to_send(), b"", "no RST_STREAM")
+        self.assertEqual((client.capacity, client.abandoned), (96, {1, 5, 7}), "each still counts against the limit")
         indexed = b"\x88" + b"\x40\x06x-seen" + b"\x03yes"  # adds x-seen to the dynamic table
         events = client.receive(frame(HEADERS, END_HEADERS | END_STREAM, 1, indexed))
-        self.assertEqual(events, [], "the cancelled stream's answer is dropped")
+        self.assertEqual(events, [], "a late answer is dropped")
         [response] = client.receive(frame(HEADERS, END_HEADERS | END_STREAM, 3, b"\x88\xbe"))
         self.assertEqual(response.headers["x-seen"], "yes", "but its header block still updated the table")
+        self.assertEqual(client.receive(frame(RST_STREAM, 0, 5, struct.pack("!I", INTERNAL_ERROR))), [],
+                         "a reset ends one as quietly")
+        [goaway] = client.receive(frame(GOAWAY, 0, 0, struct.pack("!II", 3, 0)))
+        self.assertIsInstance(goaway, http2.GoAway, "and so does a GOAWAY that says the server never read it")
+        self.assertEqual((client.abandoned, client.streams), (set(), {}))
+        self.assertEqual(client.responses, 2, "the late answer counts as one the server gave")
+
+    def test_a_smaller_header_table_is_signalled_at_the_start_of_the_next_block(self) -> None:
+        # RFC 7541 section 4.2, even for an encoder that never indexes: nghttp2 ends the
+        # connection with COMPRESSION_ERROR without it.  A request sent before the
+        # server's SETTINGS took effect (the one-query probe's) needs none.
+        for size, signalled in ((0, True), (256, True), (4095, True), (4096, False), (65536, False)):
+            with self.subTest(size=size):
+                client = http2.ClientConnection("dns.example")
+                client.initiate()
+                client.data_to_send()
+                client.request(b"before")
+                client.receive(frame(SETTINGS, 0, 0, struct.pack("!HI", 1, size)))
+                client.request(b"after")
+                client.request(b"again")
+                sent = frames_in(client.data_to_send())
+                self.assertEqual([kind for kind, *_ in sent], [HEADERS, DATA, SETTINGS, HEADERS, DATA, HEADERS, DATA])
+                blocks = [payload for kind, _, _, payload in sent if kind == HEADERS]
+                self.assertEqual([block[:1] == b"\x20" for block in blocks], [False, signalled, False])
+                decoder = http2.HpackDecoder()
+                self.assertEqual([dict(decoder.decode(block))[":method"] for block in blocks], ["POST"] * 3)
 
 
 class TestRealServerFrames(unittest.TestCase):
@@ -723,6 +781,32 @@ class TestServerConnection(unittest.TestCase):
         with self.assertRaises(http2.H2Error):
             server.receive(b"POST /dns-query HTTP/1.1\r\n")
 
+    def test_the_server_signals_a_smaller_header_table_too(self) -> None:
+        server = http2.ServerConnection()
+        server.initiate()
+        get = http2.encode_headers([(":method", "GET"), (":scheme", "http"), (":authority", "mock"), (":path", "/x")])
+        [request] = server.receive(
+            PREFACE + frame(SETTINGS, 0, 0, struct.pack("!HI", 1, 0)) + frame(HEADERS, END_HEADERS | END_STREAM, 1, get)
+        )
+        server.data_to_send()
+        self.assertTrue(server.respond(request.stream_id, 200, [("content-type", "text/plain")], b"ok"))
+        [block] = [payload for kind, _, _, payload in frames_in(server.data_to_send()) if kind == HEADERS]
+        self.assertEqual(block[:1], b"\x20")
+        self.assertEqual(dict(http2.HpackDecoder(max_table_size=0).decode(block))[":status"], "200")
+
+    def test_a_request_body_over_the_limit_is_reset_as_it_arrives(self) -> None:
+        server = http2.ServerConnection(max_body=100)
+        server.initiate()
+        events = server.receive(PREFACE + frame(SETTINGS, 0, 0) + frame(HEADERS, END_HEADERS, 1, POST)
+                                + frame(DATA, 0, 1, b"x" * 100))
+        self.assertEqual((events, list(server.streams)), ([], [1]), "100 bytes are within the limit")
+        server.data_to_send()
+        self.assertEqual(server.receive(frame(DATA, 0, 1, b"x")), [])
+        self.assertEqual([(kind, stream_id) for kind, _, stream_id, _ in frames_in(server.data_to_send())],
+                         [(RST_STREAM, 1)], "one byte more is reset at once")
+        self.assertEqual(server.streams, {}, "and none of it is kept")
+        self.assertEqual(server.receive(frame(DATA, END_STREAM, 1, b"x" * 50)), [], "what follows is ignored")
+
 
 # ---------------------------------------------------------------------------
 # a hand-framed HTTP/2 server, and the connection pool against it
@@ -740,6 +824,8 @@ class Session:
         self.index = index
         self.decoder = http2.HpackDecoder()
         self.write_lock = threading.Lock()
+        #: False once GOAWAY has ended our side (see goaway()).
+        self.writing = True
         self.cv = threading.Condition()
         self.window = 65535
         self.initial = 65535
@@ -758,6 +844,8 @@ class Session:
         self.sent_data = 0
         self.held: list[tuple[int, bytes]] = []
         self.flags: set[str] = set()
+        #: The client owes a table size update at the start of its next header block.
+        self.resize_owed = False
 
     # -- what a script asks for ---------------------------------------------
 
@@ -776,12 +864,17 @@ class Session:
     def ping(self, payload: bytes) -> None:
         self.actions.put(lambda: self._send(frame(PING, 0, 0, payload)))
 
-    def goaway(self, last_stream_id: int, code: int = 0) -> None:
-        """GOAWAY, then end our side of the connection (the client closes its own)."""
+    def goaway(self, last_stream_id: int, code: int = 0, *, close: bool = True) -> None:
+        """GOAWAY, then end our side of the connection (the client closes its own).
+        With ``close`` false the connection stays up, so the streams up to
+        ``last_stream_id`` can still be answered."""
 
         def act() -> None:
-            self._send(frame(GOAWAY, 0, 0, struct.pack("!II", last_stream_id, code)))
-            self.conn.shutdown(socket.SHUT_WR)
+            with self.write_lock:
+                self.conn.sendall(frame(GOAWAY, 0, 0, struct.pack("!II", last_stream_id, code)))
+                if close:
+                    self.conn.shutdown(socket.SHUT_WR)
+                    self.writing = False
 
         self.actions.put(act)
 
@@ -789,7 +882,12 @@ class Session:
 
     def _send(self, data: bytes) -> None:
         with self.write_lock:
-            self.conn.sendall(data)
+            # After our GOAWAY and half-close the reader still answers what it reads
+            # (a SETTINGS ACK, say).  Failing there would close the socket with the
+            # client's frames unread, which is a reset, and on Windows a reset throws
+            # away what the client had not read yet: the GOAWAY itself.
+            if self.writing:
+                self.conn.sendall(data)
 
     def _take_window(self, stream_id: int, size: int) -> bool:
         deadline = time.monotonic() + 10.0
@@ -832,8 +930,15 @@ class Session:
 
     def run(self) -> None:
         threading.Thread(target=self._writer, daemon=True).start()
-        settings = {3: self.server.max_streams, **self.server.settings}
+        server = self.server
+        if self.index < len(server.settings_delays):
+            time.sleep(server.settings_delays[self.index])  # a server slow to take this connection on
+        settings = {3: server.max_streams}
+        if server.header_table_size is not None:
+            settings[1] = server.header_table_size
         self._send(frame(SETTINGS, 0, 0, b"".join(struct.pack("!HI", k, v) for k, v in settings.items())))
+        if server.on_connect is not None:
+            server.on_connect(self)
         try:
             while True:
                 head = read_exact(self.conn, 9)
@@ -860,6 +965,11 @@ class Session:
     def _frame(self, kind: int, flags: int, stream_id: int, payload: bytes) -> None:
         if kind == SETTINGS:
             if flags & ACK:
+                # Our SETTINGS are in force.  A header table made smaller than
+                # 4,096 must be acknowledged at the start of the client's next
+                # header block (RFC 7541 section 4.2), and nghttp2 insists.
+                size = self.server.header_table_size
+                self.resize_owed = size is not None and size < 4096
                 return
             for offset in range(0, len(payload), 6):
                 key, value = struct.unpack_from("!HI", payload, offset)
@@ -880,6 +990,13 @@ class Session:
                 self.window_updates += 1
                 self.cv.notify_all()
         elif kind == HEADERS:
+            if self.resize_owed:
+                self.resize_owed = False
+                if not payload or payload[0] & 0xE0 != 0x20:
+                    self.flags.add("compression error")
+                    self._send(frame(GOAWAY, 0, 0, struct.pack("!II", 0, COMPRESSION_ERROR)))
+                    self.conn.shutdown(socket.SHUT_RDWR)
+                    return
             with self.cv:
                 self.windows[stream_id] = self.initial
                 self.open.add(stream_id)
@@ -967,10 +1084,22 @@ class H2cServer:
     """HTTP/2 over cleartext, framed by hand, doing what ``script`` says with
     each request.  An HTTP/1.1 request is answered 505, as Quad9 does."""
 
-    def __init__(self, script=answer_at_once, *, max_streams: int = 100, **settings: int) -> None:
+    def __init__(
+        self,
+        script=answer_at_once,
+        *,
+        max_streams: int = 100,
+        header_table_size: int | None = None,
+        settings_delays: tuple[float, ...] = (),
+        on_connect=None,
+    ) -> None:
+        """``settings_delays`` holds back each connection's SETTINGS, by the
+        connection's index; ``on_connect(session)`` runs once they are sent."""
         self.script = script
         self.max_streams = max_streams
-        self.settings = settings
+        self.header_table_size = header_table_size
+        self.settings_delays = settings_delays
+        self.on_connect = on_connect
         self.sessions: list[Session] = []
         self.http1_requests = 0
         self.lock = threading.Lock()
@@ -1224,25 +1353,299 @@ class TestHttp2Channel(ChannelCase):
         self.assertEqual([len(s.requests) for s in server.sessions], [3, 5])
         self.assertEqual(engine.stats.snapshot()["connections"]["lost"], 0)
 
-    def test_a_query_the_engine_timed_out_has_its_stream_cancelled(self) -> None:
+    def test_a_query_the_engine_timed_out_is_given_up_without_a_reset(self) -> None:
         def script(session: Session, stream_id: int, body: bytes) -> None:
             if pk.decode_message(body).qname.startswith("slow"):
-                return  # never answered
+                session.held.append((stream_id, body))  # answered late, below
+                return
             session.reply(stream_id, dns_answer(body))
 
         server = self.server(script)
 
-        def forget_the_slow_one(channel: Http2Channel) -> None:
+        def time_out_the_slow_one(channel: Http2Channel) -> None:
             async def later():
                 await asyncio.sleep(0.2)
                 channel.pending.pop(1, None)  # what the engine's sweeper does on a timeout
+                await asyncio.sleep(2 * Http2Channel.TICK_S)  # the pool has given its stream up
+                [(stream_id, body)] = server.sessions[0].held
+                server.sessions[0].reply(stream_id, dns_answer(body))
 
             asyncio.get_running_loop().create_task(later())
 
         engine, _, _ = self.carry(server, [dns_query("slow.example", 1), dns_query("fast.example", 2)],
-                                  after_open=forget_the_slow_one, linger=3 * Http2Channel.TICK_S)
-        self.assertEqual(sorted(engine.answers), [2])
-        self.assertIn((1, 0x8), server.sessions[0].resets, "RST_STREAM CANCEL for the abandoned query")
+                                  after_open=time_out_the_slow_one, linger=0.2 + 4 * Http2Channel.TICK_S)
+        self.assertEqual(sorted(engine.answers), [2], "the late answer is taken for nothing")
+        [session] = server.sessions
+        self.assertEqual(session.resets, [], "no RST_STREAM: the stream was left to the server")
+        self.assertEqual(session.open, set(), "which finished it")
+        self.assertEqual(engine.stats.snapshot()["connections"]["lost"], 0)
+
+    def test_a_connection_with_half_its_streams_given_up_is_replaced(self) -> None:
+        # A stream given up on keeps its place against the server's limit until the
+        # server ends it, so a connection with too many of them would run dry.
+        def script(session: Session, stream_id: int, body: bytes) -> None:
+            if not pk.decode_message(body).qname.startswith("lost"):
+                session.reply(stream_id, dns_answer(body))  # the lost ones are never answered
+
+        server = self.server(script, max_streams=10)
+        engine = FakeEngine()
+        lost = [dns_query(f"lost{i}.example", i + 1) for i in range(5)]
+        found = [dns_query(f"found{i}.example", i + 100) for i in range(5)]
+
+        def send(channel: Http2Channel, packets: list[bytes]) -> None:
+            for packet in packets:
+                channel.pending[(packet[0] << 8) | packet[1]] = True
+                channel.sendto(packet)
+
+        async def go() -> None:
+            channel = Http2Channel(engine, Endpoint("127.0.0.1", server.port, "http", http_version="2"), 0, timeout=0.5)
+            await channel.open()
+            try:
+                send(channel, [found[0], *lost])
+                await until(lambda: len(server.requests) == 6, what="the requests")
+                for packet in lost:
+                    del channel.pending[(packet[0] << 8) | packet[1]]  # the engine times them out
+                await until(lambda: len(server.sessions) == 2, what="a second connection")
+                send(channel, found[1:])
+                await until(lambda: not channel.pending, what="the answers")
+            finally:
+                channel.close()
+                await channel.wait_closed()
+
+        asyncio.run(go())
+        first, second = server.sessions
+        self.assertEqual(first.resets, [], "none of the five was reset")
+        self.assertEqual(len(first.goaways), 1, "five of the server's ten streams given up: the client retired it")
+        self.assertEqual(len(second.requests), 4)
+        self.assertEqual(sorted(engine.answers), [100, 101, 102, 103, 104])
+        connections = engine.stats.snapshot()["connections"]
+        self.assertEqual((connections["opened"], connections["lost"]), (2, 0))
+
+    def test_a_fixed_pool_that_runs_out_of_room_replaces_its_most_given_up_connection(self) -> None:
+        # --connections fixes the pool, so it cannot grow when it runs short.  A
+        # quarter of a connection's limit given up on is then reason enough to
+        # replace it: at 2,000 qps with a fifth of the streams never answered, a
+        # pool of four dropped 6,504 queries for want of room without this, 709 with it.
+        def script(session: Session, stream_id: int, body: bytes) -> None:
+            if pk.decode_message(body).qname.startswith("found"):
+                session.reply(stream_id, dns_answer(body))  # the rest are held, unanswered
+
+        server = self.server(script, max_streams=8)
+        engine = FakeEngine()
+
+        def send(channel: Http2Channel, names: list[str], first_qid: int) -> list[int]:
+            qids = list(range(first_qid, first_qid + len(names)))
+            for qid, name in zip(qids, names):
+                channel.pending[qid] = True
+                channel.sendto(dns_query(name, qid))
+            return qids
+
+        async def go() -> None:
+            channel = Http2Channel(engine, Endpoint("127.0.0.1", server.port, "http", http_version="2"), 0,
+                                   size=1, grow_to=1, timeout=0.5)
+            await channel.open()
+            try:
+                send(channel, ["found0.example"], 100)
+                lost = send(channel, ["lost0.example", "lost1.example"], 1)
+                await until(lambda: len(server.requests) == 3 and 100 in engine.answers, what="the requests")
+                for qid in lost:
+                    del channel.pending[qid]  # timed out: 2 of 8 given up, too few to retire it alone
+                await until(lambda: len(channel.connections[0].h2.abandoned) == 2, what="the pool to give them up")
+                held = send(channel, [f"held{i}.example" for i in range(6)], 10)
+                self.assertEqual(channel.room(), 0)
+                channel.saturated(1)  # what the engine does when it drops a query for want of room
+                # At once: not the replacement of a connection that stopped answering, 2 s on.
+                await until(lambda: len(server.sessions) == 2 and channel.room() > 0, what="a replacement", timeout=1.0)
+                send(channel, ["found1.example"], 101)
+                await until(lambda: 101 in engine.answers, what="an answer on the replacement")
+                for qid in held:
+                    del channel.pending[qid]
+                await until(lambda: server.sessions[0].goaways, what="the first connection to close")
+            finally:
+                channel.close()
+                await channel.wait_closed()
+
+        asyncio.run(go())
+        first, second = server.sessions
+        self.assertEqual(first.resets, [])
+        self.assertEqual([pk.decode_message(body).qname for _, body in second.requests], ["found1.example"])
+        self.assertEqual(engine.stats.snapshot()["connections"]["lost"], 0)
+
+    def test_a_server_that_turns_every_connection_away_is_not_hammered(self) -> None:
+        # A server at its connection limit, shedding load or restarting answers a new
+        # connection's SETTINGS with GOAWAY.  The pool used to replace it at once, and
+        # opened connections as fast as the handshakes went (2,778 in two seconds).
+        for code in (0, ENHANCE_YOUR_CALM):
+            with self.subTest(code=code):
+
+                def turn_away(session: Session, code: int = code) -> None:
+                    if session.index:  # the first is sent away once the run is under way
+                        session.goaway(0, code)
+
+                server = self.server(on_connect=turn_away)
+                engine = FakeEngine()
+
+                async def go() -> None:
+                    # As in a run: a reset met while closing one of these is not printed.
+                    asyncio.get_running_loop().set_exception_handler(_ignore_connection_resets)
+                    endpoint = Endpoint("127.0.0.1", server.port, "http", http_version="2")
+                    channel = Http2Channel(engine, endpoint, 0)
+                    await channel.open()
+                    server.sessions[0].goaway(0, code)
+                    try:
+                        await asyncio.sleep(2.0)
+                    finally:
+                        channel.close()
+                        await channel.wait_closed()
+
+                asyncio.run(go())
+                self.assertGreaterEqual(len(server.sessions), 2, "it kept trying")
+                self.assertLessEqual(len(server.sessions), 8, "but waited, longer each time")
+                if not code:
+                    # A plain GOAWAY, then our own close of an empty connection: nothing lost.
+                    self.assertEqual(engine.stats.snapshot()["connections"]["lost"], 0)
+
+    def test_a_server_that_turns_away_the_first_connection_too_does_not_stop_the_run(self) -> None:
+        # It spoke HTTP/2 (its SETTINGS came first), so the run starts.  Whether the
+        # pool still had the connection when it looked was a race; losing it ended the
+        # run before it began with "no connection could be opened", which was untrue.
+        server = self.server(on_connect=lambda session: session.goaway(0))
+        engine = FakeEngine()
+
+        async def go() -> None:
+            asyncio.get_running_loop().set_exception_handler(_ignore_connection_resets)
+            channel = Http2Channel(engine, Endpoint("127.0.0.1", server.port, "http", http_version="2"), 0)
+            await channel.open()
+            try:
+                await until(lambda: channel._turned_away, what="the connection to be sent away")
+                self.assertEqual(channel.last_error, "the server sent a new connection away before it answered anything")
+                await until(lambda: not channel.connections and not channel._connecting, what="a moment with none")
+                with self.assertRaises(TransportError) as caught:
+                    channel.sendto(dns_query("example.org", 1))
+                # The reason is the latest: a turn-away, or a reopening this server cut short.
+                self.assertRegex(str(caught.exception), rf"^no open connection to http://127\.0\.0\.1:{server.port}/dns-query: .")
+            finally:
+                channel.close()
+                await channel.wait_closed()
+
+        asyncio.run(go())
+
+    def test_a_reset_met_closing_a_connection_the_server_sent_away_is_not_a_loss(self) -> None:
+        # After the server's GOAWAY the client says GOAWAY back and closes.  A server
+        # that has already closed answers that write with a reset, and the transport
+        # reports the abort as the connection ends.  Nothing was on the connection, so
+        # nothing was lost: it was counted lost, with the abort as the reason.
+        engine = FakeEngine()
+
+        class AbortingTransport:
+            """Ends as a proactor transport does when its last write meets a reset."""
+
+            def __init__(self, protocol) -> None:
+                self.protocol, self.closing = protocol, False
+
+            def get_extra_info(self, name, default=None):
+                return default
+
+            def write(self, data: bytes) -> None:
+                pass
+
+            def is_closing(self) -> bool:
+                return self.closing
+
+            def close(self) -> None:
+                self.closing = True
+                abort = ConnectionAbortedError(10053, "An established connection was aborted")
+                asyncio.get_running_loop().call_soon(self.protocol.connection_lost, abort)
+
+            abort = close
+
+        async def go() -> None:
+            channel = Http2Channel(engine, Endpoint("127.0.0.1", 9, "http", http_version="2"), 0)
+            connection = channel._new_connection()
+            connection.connection_made(AbortingTransport(connection))
+            connection.data_received(frame(SETTINGS, 0, 0))
+            connection.data_received(frame(GOAWAY, 0, 0, struct.pack("!II", 0, 0)))
+            try:
+                await until(lambda: not channel.connections, what="the connection to end")
+                self.assertEqual(engine.stats.snapshot()["connections"]["lost"], 0)
+                self.assertEqual(channel.last_error, "the server sent a new connection away before it answered anything")
+            finally:
+                channel.close()
+                await channel.wait_closed()
+
+        asyncio.run(go())
+
+    def test_a_reused_id_is_not_given_its_old_querys_late_answer(self) -> None:
+        # The engine reuses a transaction ID once its query has timed out.  When the
+        # reuse came while the only connection was going away and its replacement was
+        # still opening, the new query waited with the old one's stream still on
+        # record, took the old query's late answer, and was never sent.
+        def script(session: Session, stream_id: int, body: bytes) -> None:
+            if pk.decode_message(body).qname.startswith("old"):
+                session.held.append((stream_id, body))
+            else:
+                session.reply(stream_id, dns_answer(body))
+
+        server = self.server(script, settings_delays=(0.0, 1.0))  # the replacement is slow to start
+        engine = FakeEngine()
+
+        class Unattended(Http2Channel):
+            TICK_S = 60.0  # no upkeep between the steps below
+
+        async def go() -> None:
+            channel = Unattended(engine, Endpoint("127.0.0.1", server.port, "http", http_version="2"), 0)
+            await channel.open()
+            try:
+                for packet in (dns_query("warm.example", 4), dns_query("old-query-a.example", 5)):
+                    channel.pending[(packet[0] << 8) | packet[1]] = True
+                    channel.sendto(packet)
+                await until(lambda: 4 in engine.answers and server.sessions[0].held, what="the first answer")
+                del channel.pending[5]  # the engine times the old query out
+                server.sessions[0].goaway(3, close=False)  # graceful: stream 3 will still be answered
+                await until(lambda: channel._connecting, what="the replacement to start opening")
+                channel.pending[5] = True
+                channel.sendto(dns_query("new-query-b.example", 5))  # waits for the replacement
+                [(stream_id, body)] = server.sessions[0].held
+                server.sessions[0].reply(stream_id, dns_answer(body))  # the old query's late answer
+                await until(lambda: 5 not in channel.pending, what="an answer for the new query")
+            finally:
+                channel.close()
+                await channel.wait_closed()
+
+        asyncio.run(go())
+        self.assertEqual(pk.decode_message(engine.answers[5]).qname, "new-query-b.example")
+        self.assertEqual([pk.decode_message(body).qname for _, body in server.sessions[1].requests],
+                         ["new-query-b.example"])
+
+    def test_a_header_table_the_server_shrinks_is_signalled(self) -> None:
+        # The server here insists on the size update, as nghttp2 does.  Without it every
+        # request after the SETTINGS acknowledgement met GOAWAY (COMPRESSION_ERROR): a
+        # run got nothing back, though the one-query probe, sent before it, passed.
+        for size in (0, 256):
+            with self.subTest(size=size):
+                server = self.server(header_table_size=size)
+                packets = self.queries(20)
+                engine, _, _ = self.carry(server, packets, deadline=5.0)
+                self.assert_each_answers_its_own(engine, packets)
+                self.assertEqual(len(server.sessions), 1)
+                self.assertNotIn("compression error", server.sessions[0].flags)
+
+    def test_a_connection_that_ends_before_http2_begins_leaves_no_unretrieved_error(self) -> None:
+        # A reconnect cancelled inside create_connection as a run ends: the protocol
+        # exists, and nobody is waiting on it when the connection drops.  asyncio
+        # printed "Future exception was never retrieved", with a traceback.
+        async def go() -> list[str]:
+            reported: list[str] = []
+            asyncio.get_running_loop().set_exception_handler(lambda _loop, context: reported.append(context["message"]))
+            channel = Http2Channel(FakeEngine(), Endpoint("127.0.0.1", 9, "http", http_version="2"), 0)
+            connection = channel._new_connection()
+            connection.connection_lost(ConnectionResetError("reset while opening"))
+            del connection
+            gc.collect()
+            await asyncio.sleep(0)
+            return reported
+
+        self.assertEqual(asyncio.run(go()), [])
 
     def test_a_server_that_only_speaks_http1_is_named(self) -> None:
         server = Http1OnlyServer()
@@ -1394,6 +1797,91 @@ class TestMockHttp2(unittest.TestCase):
         self.assertGreater(result.errors, 0)
         self.assertEqual(result.timeouts, 0)
         self.assertIn("503", stats.snapshot()["connections"]["last_error"])
+
+    def test_a_client_that_stops_reading_does_not_stall_the_mock(self) -> None:
+        # Answers are written from the mock's pool of reply threads.  One h2c client
+        # that sent requests and stopped reading left a thread blocked in a write,
+        # holding its connection's lock, and the other reply threads waiting for that
+        # lock: the whole mock, UDP included, stopped answering for good.
+        mock = MockAppliance(scenario="good", latency_ms=5.0, jitter_ms=0.0, workers=4, port=0, doh_port=0)
+        setup = _DohHandler.setup
+
+        def small_buffer(handler: _DohHandler) -> None:
+            handler.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)  # a few hundred answers fill it
+            setup(handler)
+
+        with patch.object(_DohHandler, "setup", small_buffer):
+            mock.start()
+            self.addCleanup(mock.stop)
+            client = socket.socket()
+            self.addCleanup(client.close)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.connect((mock.host, mock.doh_port))
+            client.settimeout(0.5)
+            query = dns_query("example.org")
+            try:
+                client.sendall(PREFACE + frame(SETTINGS, 0, 0))
+                for first in range(1, 8000, 100):  # 4,000 requests, and not a byte read back
+                    client.sendall(b"".join(frame(HEADERS, END_HEADERS, stream_id, POST)
+                                            + frame(DATA, END_STREAM, stream_id, query)
+                                            for stream_id in range(first, first + 100, 2)))
+            except OSError:
+                pass  # the mock stopped reading: its writes are stuck
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(udp.close)
+            udp.settimeout(4.0)
+            probe, qid = pk.encode_query("probe.example", "A")
+            udp.sendto(probe, (mock.host, mock.port))
+            try:
+                answer, _ = udp.recvfrom(4096)
+            except TimeoutError:
+                self.fail("the mock stopped answering UDP")
+            self.assertEqual(pk.decode_message(answer).qid, qid)
+
+    def test_an_unfinished_request_does_not_hold_a_connection_open(self) -> None:
+        # The idle timeout waited for every stream to close, so a request whose body
+        # never came kept its connection, and a thread, for good.
+        with patch.object(_DohHandler, "timeout", 0.5):
+            with socket.create_connection((self.mock.host, self.mock.doh_port), timeout=5.0) as sock:
+                sock.sendall(PREFACE + frame(SETTINGS, 0, 0) + frame(HEADERS, END_HEADERS, 1, POST))  # no body, ever
+                started = time.monotonic()
+                try:
+                    while sock.recv(65535):
+                        pass
+                except TimeoutError:
+                    self.fail("the mock kept the connection open")
+                except ConnectionResetError:
+                    pass
+                self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_an_oversized_request_body_is_reset_as_it_arrives(self) -> None:
+        # A DNS message is at most 65,535 bytes.  The mock read up to 1 MiB of a body,
+        # giving the window back as it went, before it looked: 100 streams held 100 MB.
+        with socket.create_connection((self.mock.host, self.mock.doh_port), timeout=3.0) as sock:
+            body = b"".join(frame(DATA, 0, 1, b"\0" * 16384) for _ in range(3)) + frame(DATA, 0, 1, b"\0" * 16383)
+            sock.sendall(PREFACE + frame(SETTINGS, 0, 0) + frame(HEADERS, END_HEADERS, 1, POST) + body)
+            given = {0: 0, 1: 0}  # 65,535 bytes: the whole window, and as long as a DNS message can be
+            while not (given[0] and given[1]):
+                kind, _, stream_id, payload = read_frame(sock)
+                if kind == WINDOW_UPDATE:
+                    given[stream_id] += int.from_bytes(payload, "big")
+            sock.sendall(frame(DATA, 0, 1, b"\0"))  # one byte more
+            kind = None
+            while kind != RST_STREAM:
+                kind, _, stream_id, payload = read_frame(sock)
+            self.assertEqual(stream_id, 1)
+
+    def test_an_answer_the_client_gave_up_on_is_not_counted(self) -> None:
+        slow = MockAppliance(scenario="good", latency_ms=300.0, jitter_ms=0.0, port=0, doh_port=0)
+        slow.start()
+        self.addCleanup(slow.stop)
+        with socket.create_connection((slow.host, slow.doh_port), timeout=3.0) as sock:
+            sock.sendall(PREFACE + frame(SETTINGS, 0, 0) + frame(HEADERS, END_HEADERS, 1, POST)
+                         + frame(DATA, END_STREAM, 1, dns_query("example.org"))
+                         + frame(RST_STREAM, 0, 1, struct.pack("!I", CANCEL)))  # gave up before the answer
+            time.sleep(0.8)  # past the 300 ms the answer takes
+        stats = slow.stats
+        self.assertEqual((stats["received"], stats["answered"]), (1, 0))
 
 
 class TestChoosingTheVersion(unittest.TestCase):

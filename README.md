@@ -619,7 +619,9 @@ response split at every byte.
 `tests/test_http2.py` checks HPACK against every example in RFC 7541 and against headers
 recorded from Quad9 and Google, then runs the HTTP/2 client against a server that answers
 out of order, splits its headers, pads, sends more than a flow-control window, refuses
-streams, says GOAWAY in the middle of a run and allows two streams at a time.
+streams, says GOAWAY in the middle of a run, allows two streams at a time, leaves streams
+unanswered, shrinks its header table and turns every new connection away. It also checks
+that an h2c client that stops reading cannot stall the mock.
 
 `tests/test_cli.py` covers the command surface and the safety guards, and exists
 because two bugs were only ever visible end to end: `serve --mock` silently ignored
